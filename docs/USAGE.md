@@ -15,7 +15,9 @@ Only one Blackbox can run at a time; a second start brings the existing
 window to the front.
 
 **Autostart:** Settings › "Start Blackbox automatically at sign-in". Blackbox
-then starts without a window in the notification area. For the frame rate to
+then starts without a window in the notification area. An update through the
+installer removes the entry; Blackbox remembers the choice and puts it back
+on its next start. For the frame rate to
 be measured there as well, choose "Allow frame capture permanently" once (see
 [INSTALL.md](INSTALL.md)).
 
@@ -45,7 +47,9 @@ game settings.
 - **building baseline** – three sessions with frame data are needed before
   anything is compared.
 - **normal** – within the usual range of the game.
-- **drop** – clearly slower than the median of the last good sessions.
+- **drop** – clearly slower than the median of the last good sessions, or
+  clearly more stutters at a similar frame rate (at least twice as many and
+  at least 3 more per minute than usual).
 - **better** – clearly faster.
 - **no frame data** – session without measurement (PresentMon missing, no
   rights, or played too briefly).
@@ -62,8 +66,25 @@ CPU time (from 1 % of the whole CPU). A program that used at least 2 % in the
 slow session and nothing or far less in the good ones becomes a suspect – a
 virus scan or an update service, for example.
 
+Windows updates that Windows itself removed because a newer update replaced
+them ("replaced by a newer update" in the journal) are not suspects.
+Uninstalling the newest update is.
+
 If the list is empty, the cause lies outside of what is recorded, such as
 temperature or a more demanding game scene.
+
+### Counter-tests
+
+Undid a suspected change (rolled back a driver, closed a program)? Click
+"I undid this – test it" (or `blackbox countertest <session> <no>`). The
+sessions after that decide:
+
+- **Confirmed** – the game runs normally again: that was the cause.
+- **Not the cause** – the game stays slow.
+- **Unclear** – one session afterwards was normal, the other slow.
+
+One session alone can be an outlier, so its outcome is shown as
+*provisional*; the second session settles it.
 
 ### Excluding untypical sessions
 
@@ -81,9 +102,18 @@ included.
 
 ### Notifications
 
-On a performance drop or a possible reset of game settings, Windows shows a
-message even when Blackbox only runs in the notification area. Turn it off
-under Settings › Notifications.
+Windows shows a message even when Blackbox only runs in the notification
+area:
+
+- on a performance drop,
+- on a possible reset of game settings,
+- when a critical game setting changed: refresh rate, resolution, window
+  mode, V-Sync or frame limit (resets often touch only a few settings, so
+  these are announced on their own),
+- when a game is set to a lower refresh rate than the main monitor runs at
+  (for example 60 Hz on a 480 Hz monitor).
+
+Turn them off under Settings › Notifications.
 
 ## Loadout Vault
 
@@ -101,7 +131,12 @@ bindings, sensitivity) whenever they change. Save games are not backed up.
   diff, the "Type" column shows what a setting counts as. Available for INI,
   Valve (`.vcfg`, `video.txt`, `.lst`) and `.cfg` files.
 - Changes to settings also appear in the change journal and as suspects if
-  performance drops afterwards.
+  performance drops afterwards. Changed critical settings are named with
+  their old and new value ("incl. display/FPS limit" in the version list).
+- **Kept versions** – the newest 50 versions per file, plus the first backup
+  and every possible reset together with the version before it. Values a
+  game rewrites on every start (counters, last-used state) do not create a
+  new version each time; the latest such version is updated instead.
 
 Detected automatically: Unreal Engine games, Source 2 games (CS2, Dota 2,
 Deadlock) as well as Elden Ring, Red Dead Redemption 2 and GTA V. For other
@@ -188,5 +223,15 @@ Example for own paths (folders are backed up without subfolders):
   permanently" in the settings or start Blackbox as administrator.
 - **A game is not detected** – does it appear in `blackbox games`? Steam,
   Epic, GOG, Battle.net, EA app, Ubisoft Connect and Riot are detected.
-- **Restore refused** – the game is still running or the file is read-only.
+- **Restore or import refused** – the game is still running (also when it
+  is ignored in the settings) or the file is read-only.
+- **"The settings file is damaged"** – `config.json` could not be read.
+  Blackbox keeps recording with the defaults; "Reset settings" replaces the
+  file and keeps the damaged one next to it as `config.broken-<time>.json`.
+- **Displays** – monitors are recognised by their hardware id, not by the
+  Windows display number. A monitor that is switched off is not reported as
+  removed.
+- **Running as administrator** – Blackbox then starts PresentMon only if it
+  carries a valid signature by Intel (checked again whenever the file
+  changes), because the file lies in a folder your user account can write to.
 - **More details** – logs under `%LOCALAPPDATA%\Blackbox\data\logs\`.

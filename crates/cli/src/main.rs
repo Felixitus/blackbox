@@ -69,6 +69,19 @@ enum Cmd {
     Exclude { session: i64 },
     /// Use an excluded session for comparison again
     Include { session: i64 },
+    /// Accept a slow session as the new normal (earlier sessions no longer count)
+    Accept {
+        session: i64,
+        /// Take the acceptance back
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Mark a suspect of a slow session as undone; the next session shows whether it was the cause
+    Countertest {
+        session: i64,
+        /// Number of the suspect as listed by `analyze`
+        suspect: usize,
+    },
     /// Print a report of a session for forums or support (Markdown)
     Report {
         session: i64,
@@ -156,6 +169,14 @@ fn german_help(cmd: Command) -> Command {
         .mut_subcommand("analyze", |c| c.about("Leistungseinbrüche und ihre möglichen Ursachen anzeigen").mut_arg("game", |a| a.help(game)))
         .mut_subcommand("exclude", |c| c.about("Eine Session als nicht repräsentativ markieren (zählt nicht für den Vergleich)"))
         .mut_subcommand("include", |c| c.about("Eine ausgeschlossene Session wieder einbeziehen"))
+        .mut_subcommand("accept", |c| {
+            c.about("Eine langsame Session als neuen Normalzustand übernehmen (frühere Sessions zählen nicht mehr)")
+                .mut_arg("undo", |a| a.help("Die Übernahme zurücknehmen"))
+        })
+        .mut_subcommand("countertest", |c| {
+            c.about("Einen Verdächtigen als rückgängig gemacht markieren; die nächste Session zeigt, ob er die Ursache war")
+                .mut_arg("suspect", |a| a.help("Nummer des Verdächtigen laut `analyze`"))
+        })
         .mut_subcommand("report", |c| {
             c.about("Bericht zu einer Session für Forum oder Support ausgeben (Markdown)")
                 .mut_arg("out", |a| a.help("In diese Datei schreiben statt auf die Konsole"))
@@ -241,11 +262,9 @@ fn fmt_change(c: &ChangeEvent) -> String {
             tr!("entfernt (war: {o})", "removed (was: {o})")
         }
         ChangeKind::Modified if c.old_value.is_none() => c.new_value.clone().unwrap_or_default(),
-        ChangeKind::Modified => format!(
-            "{} → {}",
-            c.old_value.as_deref().unwrap_or("?"),
-            c.new_value.as_deref().unwrap_or("?")
-        ),
+        ChangeKind::Modified => {
+            format!("{} → {}", c.old_value.as_deref().unwrap_or("?"), c.new_value.as_deref().unwrap_or("?"))
+        }
     };
     format!("[{}] {}: {}", c.category.label(), c.label, detail)
 }
@@ -256,7 +275,10 @@ fn fmt_pct(v: f64) -> String {
 
 fn print_scan(report: &ScanReport) {
     for (name, err) in &report.failures {
-        eprintln!("{}", tr!("Hinweis: Sammler `{name}` übersprungen: {err}", "Note: collector `{name}` skipped: {err}"));
+        eprintln!(
+            "{}",
+            tr!("Hinweis: Sammler `{name}` übersprungen: {err}", "Note: collector `{name}` skipped: {err}")
+        );
     }
     if report.changes.is_empty() {
         println!("{}", t("Keine Änderungen seit dem letzten Scan.", "No changes since the last scan."));
@@ -277,9 +299,10 @@ fn verdict_text(v: &Verdict) -> String {
             tr!("Basis wird aufgebaut ({have}/{need} Sessions)", "building baseline ({have}/{need} sessions)")
         }
         Verdict::Normal { .. } => t("normal", "normal").into(),
-        Verdict::Regression { avg_change, low_change, .. } => {
+        Verdict::Regression { avg_change, low_change, stutter_rise, .. } => {
             let (a, l) = (fmt_pct(*avg_change), fmt_pct(*low_change));
-            tr!("EINBRUCH (Ø {a}, 1%-Low {l})", "DROP (avg. {a}, 1% low {l})")
+            let more = if *stutter_rise { t(", mehr Ruckler", ", more stutters") } else { "" };
+            tr!("EINBRUCH (Ø {a}, 1%-Low {l}{more})", "DROP (avg. {a}, 1% low {l}{more})")
         }
         Verdict::Improvement { avg_change, low_change, .. } => {
             let (a, l) = (fmt_pct(*avg_change), fmt_pct(*low_change));
@@ -292,10 +315,15 @@ fn session_line(s: &Session, verdict: &Verdict) -> String {
     let dur = s.duration_secs().map(|d| format!("{} min", d / 60)).unwrap_or_else(|| t("läuft", "running").into());
     let perf = match &s.metrics {
         Some(m) => {
-            let (avg, low, st) = (format!("{:.0}", m.avg_fps), format!("{:.0}", m.p1_low_fps), format!("{:.1}", m.stutters_per_min));
+            let (avg, low, st) =
+                (format!("{:.0}", m.avg_fps), format!("{:.0}", m.p1_low_fps), format!("{:.1}", m.stutters_per_min));
             tr!("Ø {avg} FPS, 1%-Low {low}, {st} Ruckler/min", "avg. {avg} FPS, 1% low {low}, {st} stutters/min")
         }
-        None => s.capture_note.as_deref().map(i18n::capture_note).unwrap_or_else(|| t("ohne Messung", "not measured").into()),
+        None => s
+            .capture_note
+            .as_deref()
+            .map(i18n::capture_note)
+            .unwrap_or_else(|| t("ohne Messung", "not measured").into()),
     };
     format!("#{:<4} {}  {:>7}  {:<44} {}", s.id, fmt_time(s.started_at), dur, perf, verdict_text(verdict))
 }
@@ -337,23 +365,33 @@ fn cmd_sessions(store: &Store, game: Option<String>) -> Result<()> {
 fn cmd_analyze(store: &Store, game: Option<String>) -> Result<()> {
     let mut found = false;
     for (id, name) in selected_games(store, game)? {
-        let sessions = store.sessions(Some(&id))?;
-        let analysis = analysis::analyze_sessions(&sessions, &AnalysisConfig::default());
-        for (s, a) in sessions.iter().zip(&analysis) {
-            let (Verdict::Regression { baseline, avg_change, low_change }, Some(m)) = (&a.verdict, &s.metrics) else {
+        let game = report::game_report(store, &id, &name, &AnalysisConfig::default())?;
+        for r in &game.sessions {
+            let (Verdict::Regression { baseline, avg_change, low_change, .. }, Some(m)) =
+                (&r.verdict, &r.session.metrics)
+            else {
                 continue;
             };
             found = true;
-            let (sid, when) = (s.id, fmt_time(s.started_at));
-            println!("\n{}", tr!("{name}: Einbruch in Session #{sid} vom {when}", "{name}: drop in session #{sid} on {when}"));
-            let (now, before, pct) = (format!("{:.0}", m.avg_fps), format!("{:.0}", baseline.avg_fps), fmt_pct(*avg_change));
-            println!("{}", tr!("  Ø FPS   {now} statt {before} ({pct})", "  Avg FPS {now} instead of {before} ({pct})"));
-            let (now, before, pct) = (format!("{:.0}", m.p1_low_fps), format!("{:.0}", baseline.p1_low_fps), fmt_pct(*low_change));
-            println!("{}", tr!("  1%-Low  {now} statt {before} ({pct})", "  1% low  {now} instead of {before} ({pct})"));
-            let since = a.last_good_at.unwrap_or(0);
-            let since_text = fmt_time(since);
-            let suspects = report::suspects_for(store, s, since, &a.baseline_session_ids)?;
-            if suspects.is_empty() {
+            let (sid, when) = (r.session.id, fmt_time(r.session.started_at));
+            println!(
+                "\n{}",
+                tr!("{name}: Einbruch in Session #{sid} vom {when}", "{name}: drop in session #{sid} on {when}")
+            );
+            let (now, before, pct) =
+                (format!("{:.0}", m.avg_fps), format!("{:.0}", baseline.avg_fps), fmt_pct(*avg_change));
+            println!(
+                "{}",
+                tr!("  Ø FPS   {now} statt {before} ({pct})", "  Avg FPS {now} instead of {before} ({pct})")
+            );
+            let (now, before, pct) =
+                (format!("{:.0}", m.p1_low_fps), format!("{:.0}", baseline.p1_low_fps), fmt_pct(*low_change));
+            println!(
+                "{}",
+                tr!("  1%-Low  {now} statt {before} ({pct})", "  1% low  {now} instead of {before} ({pct})")
+            );
+            let since_text = fmt_time(r.last_good_at.unwrap_or(0));
+            if r.suspects.is_empty() {
                 println!(
                     "{}",
                     tr!(
@@ -369,19 +407,72 @@ fn cmd_analyze(store: &Store, game: Option<String>) -> Result<()> {
                     )
                 );
             } else {
-                println!("{}", tr!("  Änderungen seit der letzten guten Session ({since_text}):", "  Changes since the last good session ({since_text}):"));
-                for (i, sus) in suspects.iter().enumerate() {
+                println!(
+                    "{}",
+                    tr!(
+                        "  Änderungen seit der letzten guten Session ({since_text}):",
+                        "  Changes since the last good session ({since_text}):"
+                    )
+                );
+                for (i, sus) in r.suspects.iter().enumerate() {
                     let (n, change, at) = (i + 1, fmt_change(&sus.change), fmt_time(sus.change.detected_at));
                     println!("{}", tr!("  {n}. {change} (erkannt {at})", "  {n}. {change} (detected {at})"));
                     println!("     → {}", sus.hint);
+                    let test = r
+                        .countertests
+                        .iter()
+                        .find(|c| c.test.category == sus.change.category && c.test.key == sus.change.key);
+                    if let Some(test) = test {
+                        let provisional = if test.sessions > 0 && test.sessions < report::COUNTERTEST_SESSIONS {
+                            t(" (vorläufig, nach 1 Session)", " (provisional, after 1 session)")
+                        } else {
+                            ""
+                        };
+                        println!("     {}{provisional}", countertest_text(test.status));
+                    }
                 }
+                println!(
+                    "{}",
+                    tr!(
+                        "  Eine Änderung rückgängig gemacht? `blackbox countertest {sid} <Nr>` – die nächste Session zeigt, ob sie die Ursache war.",
+                        "  Undid one of them? `blackbox countertest {sid} <no>` – the next session shows whether it was the cause."
+                    )
+                );
             }
+            println!(
+                "{}",
+                tr!(
+                    "  Dauerhaft so (z. B. nach einem Patch)? `blackbox accept {sid}` übernimmt die Session als neuen Normalzustand.",
+                    "  Permanent (e.g. after a patch)? `blackbox accept {sid}` takes the session as the new normal."
+                )
+            );
         }
     }
     if !found {
         println!("{}", t("Kein Leistungseinbruch erkannt.", "No performance drop detected."));
     }
     Ok(())
+}
+
+fn countertest_text(status: report::CounterTestStatus) -> &'static str {
+    match status {
+        report::CounterTestStatus::Pending => t(
+            "Gegentest läuft: rückgängig gemacht, wartet auf die nächste Session.",
+            "Counter-test running: undone, waiting for the next session.",
+        ),
+        report::CounterTestStatus::Confirmed => t(
+            "Gegentest bestätigt: danach lief das Spiel wieder normal – das war die Ursache.",
+            "Counter-test confirmed: the game ran normally afterwards – this was the cause.",
+        ),
+        report::CounterTestStatus::Refuted => t(
+            "Gegentest negativ: danach war das Spiel weiter langsam – das war nicht die Ursache.",
+            "Counter-test negative: the game stayed slow afterwards – this was not the cause.",
+        ),
+        report::CounterTestStatus::Mixed => t(
+            "Gegentest uneindeutig: eine Session danach war normal, eine langsam.",
+            "Counter-test unclear: one session afterwards was normal, one slow.",
+        ),
+    }
 }
 
 fn cmd_watch(store: Store, config: &Config, paths: &Paths) -> Result<()> {
@@ -422,8 +513,12 @@ fn cmd_watch(store: Store, config: &Config, paths: &Paths) -> Result<()> {
                         }
                         ServiceEvent::Session(MonitorEvent::SessionStarted { game, capturing, .. }) => {
                             let name = &game.name;
-                            let extra = if capturing { "" } else { t(" (ohne Frame-Messung)", " (without frame capture)") };
-                            println!("{now}  {}", tr!("Session gestartet: {name}{extra}", "Session started: {name}{extra}"));
+                            let extra =
+                                if capturing { "" } else { t(" (ohne Frame-Messung)", " (without frame capture)") };
+                            println!(
+                                "{now}  {}",
+                                tr!("Session gestartet: {name}{extra}", "Session started: {name}{extra}")
+                            );
                         }
                         ServiceEvent::Session(MonitorEvent::SessionEnded { game, metrics, .. }) => {
                             let perf = metrics
@@ -433,7 +528,10 @@ fn cmd_watch(store: Store, config: &Config, paths: &Paths) -> Result<()> {
                                 })
                                 .unwrap_or_else(|| t("ohne Messung", "not measured").into());
                             let name = &game.name;
-                            println!("{now}  {}", tr!("Session beendet: {name} ({perf})", "Session ended: {name} ({perf})"));
+                            println!(
+                                "{now}  {}",
+                                tr!("Session beendet: {name} ({perf})", "Session ended: {name} ({perf})")
+                            );
                         }
                     }
                 }
@@ -463,10 +561,14 @@ fn cmd_import(store: &Store, config: &Config, game: String, csv: PathBuf, exe: O
     let path = csv.display();
     let file = std::fs::File::open(&csv).with_context(|| tr!("{path} nicht lesbar", "{path} cannot be read"))?;
     let filter: Vec<String> = exe.into_iter().collect();
-    let ft = frames::read_presentmon_csv(file, &filter)?;
-    let Some(metrics) = frames::metrics_from_frametimes(&ft, config.min_frames) else {
-        let (have, need) = (ft.len(), config.min_frames);
-        bail!(tr!("Zu wenige Frames ({have}) – mindestens {need} nötig.", "Too few frames ({have}) – at least {need} needed."));
+    // The file's own time stamps are kept: gaps (loading screens) stay gaps.
+    let captured = frames::read_presentmon_frames(file, &filter)?;
+    let Ok(metrics) = frames::session_metrics(&captured.frames, None, config.min_frames, 0.0) else {
+        let (have, need) = (captured.frames.len(), config.min_frames);
+        bail!(tr!(
+            "Zu wenige Frames ({have}) – mindestens {need} nötig.",
+            "Too few frames ({have}) – at least {need} needed."
+        ));
     };
     // The file's modification time marks the end of the capture.
     let ended: Timestamp = std::fs::metadata(&csv)
@@ -479,7 +581,13 @@ fn cmd_import(store: &Store, config: &Config, game: String, csv: PathBuf, exe: O
     let id = store.start_session(&game, &name, ended - seconds)?;
     store.finish_session(id, ended, Some(&metrics), Some(&i18n::note_imported()))?;
     let (avg, low) = (format!("{:.0}", metrics.avg_fps), format!("{:.0}", metrics.p1_low_fps));
-    println!("{}", tr!("Session #{id} importiert: {name}, Ø {avg} FPS, 1%-Low {low}", "Session #{id} imported: {name}, avg. {avg} FPS, 1% low {low}"));
+    println!(
+        "{}",
+        tr!(
+            "Session #{id} importiert: {name}, Ø {avg} FPS, 1%-Low {low}",
+            "Session #{id} imported: {name}, avg. {avg} FPS, 1% low {low}"
+        )
+    );
     Ok(())
 }
 
@@ -554,11 +662,23 @@ fn cmd_vault(store: &Store, config: &Config, paths: &Paths, cmd: VaultCmd) -> Re
             let d = vault.diff_with_previous(snapshot)?;
             let file = &d.file_name;
             match d.previous_id {
-                Some(prev) => println!("{}", tr!("{file}: Sicherung #{snapshot} gegenüber #{prev}", "{file}: backup #{snapshot} compared with #{prev}")),
+                Some(prev) => println!(
+                    "{}",
+                    tr!(
+                        "{file}: Sicherung #{snapshot} gegenüber #{prev}",
+                        "{file}: backup #{snapshot} compared with #{prev}"
+                    )
+                ),
                 None => println!("{}", tr!("{file}: Ausgangsstand #{snapshot}", "{file}: initial version #{snapshot}")),
             }
             if d.binary {
-                println!("{}", t("  Binärdatei – Unterschiede können nicht einzeln angezeigt werden.", "  Binary file – differences cannot be shown individually."));
+                println!(
+                    "{}",
+                    t(
+                        "  Binärdatei – Unterschiede können nicht einzeln angezeigt werden.",
+                        "  Binary file – differences cannot be shown individually."
+                    )
+                );
             } else if d.changes.is_empty() {
                 println!("{}", t("  Keine inhaltlichen Unterschiede.", "  No differences in content."));
             }
@@ -598,13 +718,25 @@ fn cmd_vault(store: &Store, config: &Config, paths: &Paths, cmd: VaultCmd) -> Re
                         "Backup #{snapshot} of {game_name} would be written back; the current version is backed up first."
                     ));
                 }
-                println!("{}", tr!("Ausführen mit: blackbox vault restore {snapshot}{flag} --yes", "Run with: blackbox vault restore {snapshot}{flag} --yes"));
+                println!(
+                    "{}",
+                    tr!(
+                        "Ausführen mit: blackbox vault restore {snapshot}{flag} --yes",
+                        "Run with: blackbox vault restore {snapshot}{flag} --yes"
+                    )
+                );
                 return Ok(());
             }
             let out = vault::restore_and_journal(&mut vault, store, snapshot, personal, blackbox_core::now())?;
             let path = &out.path;
             match out.personal_keys {
-                Some(n) => println!("{}", tr!("{n} persönliche Einstellung(en) übernommen: {path}", "{n} personal setting(s) applied: {path}")),
+                Some(n) => println!(
+                    "{}",
+                    tr!(
+                        "{n} persönliche Einstellung(en) übernommen: {path}",
+                        "{n} personal setting(s) applied: {path}"
+                    )
+                ),
                 None => println!("{}", tr!("Wiederhergestellt: {path}", "Restored: {path}")),
             }
             if out.backed_up {
@@ -625,23 +757,44 @@ fn cmd_vault(store: &Store, config: &Config, paths: &Paths, cmd: VaultCmd) -> Re
             }
             let json = serde_json::to_string_pretty(&profile)?;
             let path = file.display();
-            std::fs::write(&file, json).with_context(|| tr!("{path} kann nicht geschrieben werden", "{path} cannot be written"))?;
+            std::fs::write(&file, json)
+                .with_context(|| tr!("{path} kann nicht geschrieben werden", "{path} cannot be written"))?;
             let files: usize = profile.games.iter().map(|g| g.files.len()).sum();
             let games = profile.games.len();
-            println!("{}", tr!("{games} Spiel(e), {files} Datei(en) exportiert nach {path}", "{games} game(s), {files} file(s) exported to {path}"));
+            println!(
+                "{}",
+                tr!(
+                    "{games} Spiel(e), {files} Datei(en) exportiert nach {path}",
+                    "{games} game(s), {files} file(s) exported to {path}"
+                )
+            );
         }
         VaultCmd::Import { file, yes } => {
             let path = file.display();
-            let text = std::fs::read_to_string(&file).with_context(|| tr!("{path} nicht lesbar", "{path} cannot be read"))?;
-            let profile: vault::Profile = serde_json::from_str(&text)
-                .context(t("Die Datei ist kein gültiges Blackbox-Profil", "The file is not a valid Blackbox profile"))?;
+            let text =
+                std::fs::read_to_string(&file).with_context(|| tr!("{path} nicht lesbar", "{path} cannot be read"))?;
+            let profile: vault::Profile = serde_json::from_str(&text).context(t(
+                "Die Datei ist kein gültiges Blackbox-Profil",
+                "The file is not a valid Blackbox profile",
+            ))?;
             // Make sure the vault knows the local files and has their current state.
             let games = launchers::installed_games()?;
-            vault::check_and_journal(&mut vault, store, &games, &KnownDirs::detect(), &config.vault_custom_paths, None, blackbox_core::now())?;
+            vault::check_and_journal(
+                &mut vault,
+                store,
+                &games,
+                &KnownDirs::detect(),
+                &config.vault_custom_paths,
+                None,
+                blackbox_core::now(),
+            )?;
             let running = monitor::running_game_ids(&games)?;
             if let Some(g) = profile.games.iter().find(|g| running.contains(&g.game_id)) {
                 let name = &g.game_name;
-                bail!(tr!("{name} läuft gerade. Bitte das Spiel zuerst beenden.", "{name} is running. Please close the game first."));
+                bail!(tr!(
+                    "{name} läuft gerade. Bitte das Spiel zuerst beenden.",
+                    "{name} is running. Please close the game first."
+                ));
             }
             let items = if yes {
                 vault::import_and_journal(&mut vault, store, &profile, blackbox_core::now())?
@@ -649,12 +802,21 @@ fn cmd_vault(store: &Store, config: &Config, paths: &Paths, cmd: VaultCmd) -> Re
                 vault.import_profile(&profile, false, blackbox_core::now())?
             };
             if items.is_empty() {
-                println!("{}", t("Keine passenden Spiele oder Dateien auf diesem PC gefunden.", "No matching games or files found on this PC."));
+                println!(
+                    "{}",
+                    t(
+                        "Keine passenden Spiele oder Dateien auf diesem PC gefunden.",
+                        "No matching games or files found on this PC."
+                    )
+                );
             }
             for i in &items {
                 let (game, label) = (&i.game_name, &i.label);
                 if let Some(reason) = &i.skipped {
-                    println!("{}", tr!("{game} – {label}: übersprungen ({reason})", "{game} – {label}: skipped ({reason})"));
+                    println!(
+                        "{}",
+                        tr!("{game} – {label}: übersprungen ({reason})", "{game} – {label}: skipped ({reason})")
+                    );
                     continue;
                 }
                 let n = i.changed.len();
@@ -663,7 +825,10 @@ fn cmd_vault(store: &Store, config: &Config, paths: &Paths, cmd: VaultCmd) -> Re
                 } else if i.changed.is_empty() {
                     tr!("{game} – {label}: bereits gleich", "{game} – {label}: already the same")
                 } else {
-                    tr!("{game} – {label}: {n} Einstellung(en) würden übernommen", "{game} – {label}: {n} setting(s) would be applied")
+                    tr!(
+                        "{game} – {label}: {n} Einstellung(en) würden übernommen",
+                        "{game} – {label}: {n} setting(s) would be applied"
+                    )
                 };
                 println!("{line}");
                 if !yes {
@@ -724,7 +889,8 @@ fn main() -> Result<()> {
 
     let paths = paths_for(cli.data_dir.as_ref())?;
     let log_dir = paths.log_dir.display();
-    std::fs::create_dir_all(&paths.log_dir).with_context(|| tr!("{log_dir} kann nicht angelegt werden", "{log_dir} cannot be created"))?;
+    std::fs::create_dir_all(&paths.log_dir)
+        .with_context(|| tr!("{log_dir} kann nicht angelegt werden", "{log_dir} cannot be created"))?;
     let _log_guard = init_logging(&paths);
 
     let mut config = Config::load(&paths.config_file)?;
@@ -739,7 +905,15 @@ fn main() -> Result<()> {
                 let mut v = Vault::open(&paths.vault_dir)?;
                 let games = launchers::installed_games()?;
                 let dirs = KnownDirs::detect();
-                report.changes.extend(vault::check_and_journal(&mut v, &store, &games, &dirs, &config.vault_custom_paths, None, now)?);
+                report.changes.extend(vault::check_and_journal(
+                    &mut v,
+                    &store,
+                    &games,
+                    &dirs,
+                    &config.vault_custom_paths,
+                    None,
+                    now,
+                )?);
             }
             print_scan(&report);
         }
@@ -753,14 +927,23 @@ fn main() -> Result<()> {
                 println!("  {}: {}", f.label, f.value);
             }
             if last.is_none() {
-                println!("{}", t("Noch kein Scan vorhanden. Starte mit `blackbox scan`.", "No scan yet. Start with `blackbox scan`."));
+                println!(
+                    "{}",
+                    t(
+                        "Noch kein Scan vorhanden. Starte mit `blackbox scan`.",
+                        "No scan yet. Start with `blackbox scan`."
+                    )
+                );
             }
         }
         Cmd::Changes { days } => {
             let now = blackbox_core::now();
             let changes = store.changes_between(now - days.max(0) * 86_400, now)?;
             if changes.is_empty() {
-                println!("{}", tr!("Keine Änderungen in den letzten {days} Tagen.", "No changes in the last {days} days."));
+                println!(
+                    "{}",
+                    tr!("Keine Änderungen in den letzten {days} Tagen.", "No changes in the last {days} days.")
+                );
             }
             for c in changes {
                 println!("{}  {}", fmt_time(c.detected_at), fmt_change(&c));
@@ -790,17 +973,81 @@ fn main() -> Result<()> {
                 ));
             }
             if exclude {
-                println!("{}", tr!("Session #{session} zählt nicht mehr für den Vergleich.", "Session #{session} is no longer used for comparison."));
+                println!(
+                    "{}",
+                    tr!(
+                        "Session #{session} zählt nicht mehr für den Vergleich.",
+                        "Session #{session} is no longer used for comparison."
+                    )
+                );
             } else {
-                println!("{}", tr!("Session #{session} zählt wieder für den Vergleich.", "Session #{session} is used for comparison again."));
+                println!(
+                    "{}",
+                    tr!(
+                        "Session #{session} zählt wieder für den Vergleich.",
+                        "Session #{session} is used for comparison again."
+                    )
+                );
             }
+        }
+        Cmd::Accept { session, undo } => {
+            if !store.set_rebaseline(session, !undo)? {
+                bail!(tr!("Session #{session} existiert nicht.", "Session #{session} does not exist."));
+            }
+            if undo {
+                println!(
+                    "{}",
+                    tr!(
+                        "Session #{session} ist nicht mehr der neue Normalzustand.",
+                        "Session #{session} is no longer the new normal."
+                    )
+                );
+            } else {
+                println!(
+                    "{}",
+                    tr!(
+                        "Session #{session} ist der neue Normalzustand; die Vergleichsbasis wird ab hier neu aufgebaut.",
+                        "Session #{session} is the new normal; the baseline is rebuilt from here."
+                    )
+                );
+            }
+        }
+        Cmd::Countertest { session, suspect } => {
+            let Some(s) = store.session(session)? else {
+                bail!(tr!("Session #{session} existiert nicht.", "Session #{session} does not exist."));
+            };
+            let game = report::game_report(&store, &s.game_id, &s.game_name, &AnalysisConfig::default())?;
+            let r = game.sessions.iter().find(|r| r.session.id == session).expect("session belongs to its game");
+            let Some(sus) = suspect.checked_sub(1).and_then(|i| r.suspects.get(i)) else {
+                let n = r.suspects.len();
+                bail!(tr!(
+                    "Session #{session} hat {n} Verdächtige – `blackbox analyze` zeigt ihre Nummern.",
+                    "Session #{session} has {n} suspects – `blackbox analyze` shows their numbers."
+                ));
+            };
+            store.add_countertest(
+                session,
+                sus.change.category,
+                &sus.change.key,
+                &sus.change.label,
+                blackbox_core::now(),
+            )?;
+            let label = &sus.change.label;
+            println!(
+                "{}",
+                tr!(
+                    "Gegentest für „{label}“ gestartet. Die nächste Session mit Messung entscheidet.",
+                    "Counter-test for \"{label}\" started. The next measured session decides."
+                )
+            );
         }
         Cmd::Report { session, out } => {
             let text = report::session_report_text(&store, session, &AnalysisConfig::default())?;
             match out {
                 Some(path) => {
                     let shown = path.display();
-                    std::fs::write(&path, &text).with_context(|| tr!("{shown} kann nicht geschrieben werden", "{shown} cannot be written"))?;
+                    std::fs::write(&path, &text)
+                        .with_context(|| tr!("{shown} kann nicht geschrieben werden", "{shown} cannot be written"))?;
                     println!("{}", tr!("Bericht gespeichert: {shown}", "Report saved: {shown}"));
                 }
                 None => print!("{text}"),
@@ -811,6 +1058,12 @@ fn main() -> Result<()> {
                 let shown = path.display();
                 bail!(tr!("{shown} ist keine Datei.", "{shown} is not a file."));
             }
+            if !blackbox_core::system::is_signed_by_intel(&path) {
+                bail!(t(
+                    "Die Datei trägt keine gültige Signatur von Intel und wird deshalb nicht verwendet.",
+                    "The file has no valid signature by Intel and is therefore not used."
+                ));
+            }
             let path = path.canonicalize().unwrap_or(path);
             config.presentmon_path = Some(path.clone());
             config.save(&paths.config_file)?;
@@ -820,7 +1073,10 @@ fn main() -> Result<()> {
         Cmd::SetLanguage { language } => {
             let language = language.trim().to_ascii_lowercase();
             if !["auto", "de", "en"].contains(&language.as_str()) {
-                bail!(tr!("Unbekannte Sprache `{language}` – erlaubt sind auto, de und en.", "Unknown language `{language}` – use auto, de or en."));
+                bail!(tr!(
+                    "Unbekannte Sprache `{language}` – erlaubt sind auto, de und en.",
+                    "Unknown language `{language}` – use auto, de or en."
+                ));
             }
             config.language = language;
             config.save(&paths.config_file)?;
@@ -836,14 +1092,22 @@ fn main() -> Result<()> {
             let disabled = if config.vault_enabled { "" } else { t(" (deaktiviert)", " (disabled)") };
             row("Loadout Vault:", format!("{}{disabled}", paths.vault_dir.display()));
             let pm = match config.resolve_presentmon() {
-                Some(PresentMonSource::Configured(p)) => format!("{} {}", p.display(), t("(eigener Pfad)", "(own path)")),
+                Some(PresentMonSource::Configured(p)) => {
+                    format!("{} {}", p.display(), t("(eigener Pfad)", "(own path)"))
+                }
                 Some(PresentMonSource::Bundled(p)) => format!("{} {}", p.display(), t("(mitgeliefert)", "(bundled)")),
                 None => t("nicht gefunden", "not found").to_string(),
             };
             row("PresentMon:", pm);
             row(t("Sprache:", "Language:"), format!("{} ({})", i18n::lang().code(), config.language));
             let (scan, poll) = (config.scan_interval_secs, config.poll_interval_secs);
-            println!("{}", tr!("Scan-Intervall: {scan} s, Spielerkennung alle {poll} s", "Scan interval: {scan} s, game detection every {poll} s"));
+            println!(
+                "{}",
+                tr!(
+                    "Scan-Intervall: {scan} s, Spielerkennung alle {poll} s",
+                    "Scan interval: {scan} s, game detection every {poll} s"
+                )
+            );
         }
     }
     Ok(())

@@ -22,6 +22,10 @@ pub struct AnalysisConfig {
     /// A drop must also exceed this many median absolute deviations of the
     /// baseline, so that naturally noisy games are not flagged constantly.
     pub noise_factor: f64,
+    /// Stutters per minute must at least multiply by this factor ...
+    pub min_stutter_ratio: f64,
+    /// ... and rise by at least this many per minute to count as a regression.
+    pub min_stutter_increase: f64,
 }
 
 impl Default for AnalysisConfig {
@@ -32,6 +36,8 @@ impl Default for AnalysisConfig {
             min_avg_drop: 0.10,
             min_low_drop: 0.15,
             noise_factor: 3.0,
+            min_stutter_ratio: 2.0,
+            min_stutter_increase: 3.0,
         }
     }
 }
@@ -41,6 +47,7 @@ pub struct Baseline {
     pub sessions: usize,
     pub avg_fps: f64,
     pub p1_low_fps: f64,
+    pub stutters_per_min: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -51,13 +58,20 @@ pub enum Verdict {
     /// Marked by the user as not representative.
     Excluded,
     /// Not enough earlier sessions with frame data.
-    InsufficientHistory { have: usize, need: usize },
-    Normal { baseline: Baseline },
+    InsufficientHistory {
+        have: usize,
+        need: usize,
+    },
+    Normal {
+        baseline: Baseline,
+    },
     Regression {
         baseline: Baseline,
         /// Relative change, e.g. -0.25 = 25 % slower.
         avg_change: f64,
         low_change: f64,
+        /// Clearly more stutters than usual, whatever the averages say.
+        stutter_rise: bool,
     },
     Improvement {
         baseline: Baseline,
@@ -125,6 +139,11 @@ pub fn analyze_sessions(sessions: &[Session], cfg: &AnalysisConfig) -> Vec<Sessi
             out.push(plain(s.id, Verdict::Excluded));
             continue;
         }
+        if s.rebaseline {
+            // The user accepted this session as the new normal: everything
+            // before it no longer counts, the baseline is built anew.
+            history.clear();
+        }
         let Some(m) = s.metrics else {
             out.push(plain(s.id, Verdict::NoData));
             continue;
@@ -146,18 +165,27 @@ pub fn analyze_sessions(sessions: &[Session], cfg: &AnalysisConfig) -> Vec<Sessi
         let lows: Vec<f64> = base.iter().map(|h| h.metrics.p1_low_fps).collect();
         let (avg_med, avg_mad) = median_mad(&avgs);
         let (low_med, low_mad) = median_mad(&lows);
-        let baseline = Baseline { sessions: base.len(), avg_fps: avg_med, p1_low_fps: low_med };
+        let stutters: Vec<f64> = base.iter().map(|h| h.metrics.stutters_per_min).collect();
+        let (st_med, st_mad) = median_mad(&stutters);
+        let baseline =
+            Baseline { sessions: base.len(), avg_fps: avg_med, p1_low_fps: low_med, stutters_per_min: st_med };
 
         let avg_change = if avg_med > 0.0 { m.avg_fps / avg_med - 1.0 } else { 0.0 };
         let low_change = if low_med > 0.0 { m.p1_low_fps / low_med - 1.0 } else { 0.0 };
         let avg_thr = threshold(cfg.min_avg_drop, avg_med, avg_mad, cfg.noise_factor);
         let low_thr = threshold(cfg.min_low_drop, low_med, low_mad, cfg.noise_factor);
 
-        let regressed = avg_change <= -avg_thr || low_change <= -low_thr;
+        // Hitches hurt even when the averages hold: the same FPS with twice
+        // as many hangs is not "normal".
+        let rise = m.stutters_per_min - st_med;
+        let stutter_rise = m.stutters_per_min >= st_med * cfg.min_stutter_ratio
+            && rise >= cfg.min_stutter_increase
+            && rise >= cfg.noise_factor * st_mad;
+        let regressed = avg_change <= -avg_thr || low_change <= -low_thr || stutter_rise;
         let improved = !regressed && (avg_change >= avg_thr || low_change >= low_thr);
 
         let (verdict, last_good_at) = if regressed {
-            (Verdict::Regression { baseline, avg_change, low_change }, good.last().map(|h| h.started_at))
+            (Verdict::Regression { baseline, avg_change, low_change, stutter_rise }, good.last().map(|h| h.started_at))
         } else if improved {
             (Verdict::Improvement { baseline, avg_change, low_change }, None)
         } else {
@@ -179,7 +207,7 @@ pub struct Suspect {
     pub change: ChangeEvent,
     /// 0..=1, higher = look here first.
     pub score: f64,
-    /// German hint how to verify or undo the change.
+    /// Hint how to verify or undo the change, in the current language.
     pub hint: &'static str,
 }
 
@@ -196,6 +224,8 @@ fn category_weight(c: Category) -> f64 {
         Category::Autostart => 0.3,
         Category::AudioDriver => 0.2,
         Category::BackgroundLoad => 0.75,
+        Category::Memory => 0.85,
+        Category::Display => 0.65,
     }
 }
 
@@ -242,6 +272,14 @@ fn hint(c: Category) -> &'static str {
             "Audiotreiber wurde geändert. Selten Ursache für FPS-Verlust, kann aber Ruckler durch hohe DPC-Latenz auslösen.",
             "The audio driver changed. Rarely a cause of lower FPS, but it can cause stutter through high DPC latency.",
         ),
+        Category::Memory => t(
+            "Geschwindigkeit oder Bestückung des Arbeitsspeichers hat sich geändert. Nach einem BIOS-Update ist oft das Speicherprofil (XMP/EXPO) abgeschaltet – im BIOS wieder aktivieren.",
+            "The speed or population of the memory changed. After a BIOS update the memory profile (XMP/EXPO) is often turned off – enable it again in the BIOS.",
+        ),
+        Category::Display => t(
+            "Auflösung oder Bildfrequenz eines Bildschirms hat sich geändert. In den Windows-Anzeigeeinstellungen prüfen; eine niedrigere Bildfrequenz begrenzt mit V-Sync die FPS.",
+            "The resolution or refresh rate of a display changed. Check the Windows display settings; with V-Sync a lower refresh rate caps the FPS.",
+        ),
         Category::BackgroundLoad => t(
             "Dieses Programm belegte während der langsamen Session spürbar CPU, in den guten Sessions nicht. Zum Test vor dem Spielen beenden oder seine Hintergrundaktivität abschalten.",
             "This program used noticeable CPU time during the slow session but not in the good ones. To test, close it before playing or turn off its background activity.",
@@ -268,8 +306,10 @@ pub fn sort_suspects(suspects: &mut [Suspect]) {
 pub fn rank_suspects(changes: &[ChangeEvent], game_id: &str) -> Vec<Suspect> {
     let mut suspects: Vec<Suspect> = changes
         .iter()
+        .filter(|c| !matches!(c.category, Category::GameBuild | Category::GameConfig) || c.key == game_id)
+        // An update removed because a newer one replaced it changes nothing.
         .filter(|c| {
-            !matches!(c.category, Category::GameBuild | Category::GameConfig) || c.key == game_id
+            !(c.category == Category::WindowsUpdate && c.new_value.as_deref() == Some(crate::store::SUPERSEDED))
         })
         .cloned()
         .map(make_suspect)
@@ -296,10 +336,12 @@ mod tests {
                 p01_low_fps: low * 0.8,
                 median_frametime_ms: 1000.0 / avg,
                 stutters_per_min: 0.0,
+                active_secs: 600.0,
             }),
             capture_note: None,
             excluded: false,
             load_samples: None,
+            rebaseline: false,
         }
     }
 
@@ -349,11 +391,7 @@ mod tests {
     fn noisy_game_is_not_flagged_for_normal_variation() {
         // Swings of +-20 % are normal for this game.
         let avgs = [100.0, 80.0, 120.0, 85.0, 115.0, 82.0];
-        let s: Vec<_> = avgs
-            .iter()
-            .enumerate()
-            .map(|(i, a)| session(i as i64 + 1, *a, a * 0.7))
-            .collect();
+        let s: Vec<_> = avgs.iter().enumerate().map(|(i, a)| session(i as i64 + 1, *a, a * 0.7)).collect();
         let a = analyze_sessions(&s, &AnalysisConfig::default());
         assert!(!a.iter().any(is_regression));
     }
@@ -381,6 +419,25 @@ mod tests {
         assert!(matches!(a[5].verdict, Verdict::Normal { .. }));
         assert!(!a[5].baseline_session_ids.contains(&5));
         assert_eq!(a[5].baseline_session_ids, vec![4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn accepting_a_session_starts_a_new_baseline() {
+        let mut s: Vec<_> = (1..=4).map(|i| session(i, 100.0, 70.0)).collect();
+        for i in 5..=9 {
+            s.push(session(i, 70.0, 45.0)); // a patch made the game slower for good
+        }
+        let before = analyze_sessions(&s, &AnalysisConfig::default());
+        assert!(before[4..].iter().all(is_regression));
+
+        s[4].rebaseline = true;
+        let after = analyze_sessions(&s, &AnalysisConfig::default());
+        assert!(matches!(after[4].verdict, Verdict::InsufficientHistory { have: 0, .. }));
+        assert!(matches!(after[7].verdict, Verdict::Normal { .. }), "{:?}", after[7].verdict);
+        assert_eq!(after[8].baseline_session_ids, vec![8, 7, 6, 5]);
+        // A later drop is measured against the new normal.
+        s.push(session(10, 40.0, 25.0));
+        assert!(is_regression(analyze_sessions(&s, &AnalysisConfig::default()).last().unwrap()));
     }
 
     #[test]
@@ -419,5 +476,39 @@ mod tests {
         let ids: Vec<_> = s.iter().map(|x| x.change.id).collect();
         assert_eq!(ids, vec![5, 4, 3, 1]);
         assert!(s.iter().all(|x| !x.hint.is_empty()));
+    }
+
+    #[test]
+    fn replaced_windows_updates_are_no_suspects() {
+        let removed = |id, value: Option<&str>| ChangeEvent {
+            kind: ChangeKind::Removed,
+            old_value: Some("installed".into()),
+            new_value: value.map(Into::into),
+            ..change(id, id * 10, Category::WindowsUpdate, "KB5060000")
+        };
+        let s = rank_suspects(&[removed(1, Some(crate::store::SUPERSEDED)), removed(2, None)], "steam:1");
+        let ids: Vec<_> = s.iter().map(|x| x.change.id).collect();
+        assert_eq!(ids, vec![2], "an uninstalled update stays a suspect");
+    }
+
+    #[test]
+    fn more_stutters_at_the_same_fps_are_a_regression() {
+        let with_stutters = |id: i64, st: f64| {
+            let mut s = session(id, 200.0, 140.0);
+            s.metrics.as_mut().unwrap().stutters_per_min = st;
+            s
+        };
+        let cfg = AnalysisConfig::default();
+        let mut list: Vec<Session> = (1..=4).map(|i| with_stutters(i, 2.0 + i as f64 * 0.2)).collect();
+        list.push(with_stutters(5, 12.0));
+        let a = analyze_sessions(&list, &cfg);
+        let Verdict::Regression { stutter_rise, baseline, .. } = a[4].verdict else { panic!("{:?}", a[4].verdict) };
+        assert!(stutter_rise);
+        assert!((baseline.stutters_per_min - 2.5).abs() < 1e-9);
+        // A small rise or one from almost nothing is no regression.
+        list[4] = with_stutters(5, 4.0);
+        assert!(matches!(analyze_sessions(&list, &cfg)[4].verdict, Verdict::Normal { .. }));
+        let calm: Vec<Session> = (1..=4).map(|i| with_stutters(i, 0.0)).chain([with_stutters(5, 2.0)]).collect();
+        assert!(matches!(analyze_sessions(&calm, &cfg)[4].verdict, Verdict::Normal { .. }));
     }
 }

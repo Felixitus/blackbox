@@ -5,10 +5,10 @@
 //! never shows up as "everything was removed".
 
 use crate::error::Result;
-use crate::model::{Category, Fact, Timestamp};
 use crate::launchers;
-use crate::store::Store;
 use crate::model::ChangeEvent;
+use crate::model::{Category, Fact, Timestamp};
+use crate::store::Store;
 
 pub trait Collector {
     fn name(&self) -> &'static str;
@@ -47,6 +47,8 @@ pub fn default_collectors() -> Vec<Box<dyn Collector>> {
         list.push(Box::new(windows::PowerPlan));
         list.push(Box::new(windows::SystemSettings));
         list.push(Box::new(windows::Autostart));
+        list.push(Box::new(crate::hardware::DisplayModes));
+        list.push(Box::new(crate::hardware::MemorySpeed));
     }
     list.push(Box::new(GameBuilds));
     list
@@ -61,11 +63,7 @@ pub struct ScanReport {
 }
 
 /// Run all collectors and journal the differences to the previous scan.
-pub fn run_scan(
-    store: &mut Store,
-    collectors: &[Box<dyn Collector>],
-    now: Timestamp,
-) -> Result<ScanReport> {
+pub fn run_scan(store: &mut Store, collectors: &[Box<dyn Collector>], now: Timestamp) -> Result<ScanReport> {
     let mut report = ScanReport::default();
     for c in collectors {
         match c.collect() {
@@ -96,10 +94,7 @@ pub mod windows {
     fn open(hive: HKEY, path: &str, collector: &'static str) -> Result<RegKey> {
         RegKey::predef(hive)
             .open_subkey_with_flags(path, KEY_READ)
-            .map_err(|e| Error::Collector {
-                collector,
-                message: format!("{path}: {e}"),
-            })
+            .map_err(|e| Error::Collector { collector, message: format!("{path}: {e}") })
     }
 
     fn string(key: &RegKey, name: &str) -> Option<String> {
@@ -122,11 +117,7 @@ pub mod windows {
             Category::OsBuild
         }
         fn collect(&self) -> Result<Vec<Fact>> {
-            let key = open(
-                HKEY_LOCAL_MACHINE,
-                r"SOFTWARE\Microsoft\Windows NT\CurrentVersion",
-                self.name(),
-            )?;
+            let key = open(HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", self.name())?;
             let build = string(&key, "CurrentBuild").unwrap_or_default();
             let ubr = dword(&key, "UBR").unwrap_or(0);
             let display = string(&key, "DisplayVersion").unwrap_or_default();
@@ -149,10 +140,7 @@ pub mod windows {
     pub(crate) fn kb_from_package_name(name: &str) -> Option<String> {
         let upper = name.to_ascii_uppercase();
         let start = upper.find("KB")?;
-        let digits: String = upper[start + 2..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
+        let digits: String = upper[start + 2..].chars().take_while(|c| c.is_ascii_digit()).collect();
         (digits.len() >= 6).then(|| format!("KB{digits}"))
     }
 
@@ -169,15 +157,9 @@ pub mod windows {
                 r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\Packages",
                 self.name(),
             )?;
-            let kbs: BTreeSet<String> = key
-                .enum_keys()
-                .flatten()
-                .filter_map(|name| kb_from_package_name(&name))
-                .collect();
-            Ok(kbs
-                .into_iter()
-                .map(|kb| Fact::new(Category::WindowsUpdate, kb.clone(), kb, "installed"))
-                .collect())
+            let kbs: BTreeSet<String> =
+                key.enum_keys().flatten().filter_map(|name| kb_from_package_name(&name)).collect();
+            Ok(kbs.into_iter().map(|kb| Fact::new(Category::WindowsUpdate, kb.clone(), kb, "installed")).collect())
         }
     }
 
@@ -225,17 +207,11 @@ pub mod windows {
                 let Ok(dev) = class.open_subkey_with_flags(&sub, KEY_READ) else {
                     continue;
                 };
-                let (Some(desc), Some(version)) =
-                    (string(&dev, "DriverDesc"), string(&dev, "DriverVersion"))
-                else {
+                let (Some(desc), Some(version)) = (string(&dev, "DriverDesc"), string(&dev, "DriverVersion")) else {
                     continue;
                 };
                 let date = string(&dev, "DriverDate").unwrap_or_default();
-                let value = if date.is_empty() {
-                    version
-                } else {
-                    format!("{version} ({date})")
-                };
+                let value = if date.is_empty() { version } else { format!("{version} ({date})") };
                 // Several instances of the same device share one driver.
                 if !facts.iter().any(|f| f.key == desc) {
                     facts.push(Fact::new(self.category, desc.clone(), desc, value));
@@ -260,12 +236,7 @@ pub mod windows {
             let key = open(HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS", self.name())?;
             let version = string(&key, "BIOSVersion").unwrap_or_default();
             let date = string(&key, "BIOSReleaseDate").unwrap_or_default();
-            Ok(vec![Fact::new(
-                Category::Bios,
-                "bios",
-                "BIOS/UEFI firmware",
-                format!("{version} ({date})"),
-            )])
+            Ok(vec![Fact::new(Category::Bios, "bios", "BIOS/UEFI firmware", format!("{version} ({date})"))])
         }
     }
 
@@ -292,12 +263,7 @@ pub mod windows {
                 .map(|s| s.rsplit(',').next().unwrap_or(&s).trim().to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| guid.clone());
-            Ok(vec![Fact::new(
-                Category::PowerPlan,
-                "active",
-                "Active power plan",
-                friendly,
-            )])
+            Ok(vec![Fact::new(Category::PowerPlan, "active", "Active power plan", friendly)])
         }
     }
 
@@ -317,7 +283,11 @@ pub mod windows {
 
     // Values are language-neutral codes; `i18n::fact_value` renders them.
     fn on_off(v: u32) -> String {
-        if v != 0 { "on".into() } else { "off".into() }
+        if v != 0 {
+            "on".into()
+        } else {
+            "off".into()
+        }
     }
 
     fn hags(v: u32) -> String {
@@ -410,11 +380,7 @@ pub mod windows {
             let sources = [
                 (HKEY_CURRENT_USER, "HKCU", r"Software\Microsoft\Windows\CurrentVersion\Run"),
                 (HKEY_LOCAL_MACHINE, "HKLM", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
-                (
-                    HKEY_LOCAL_MACHINE,
-                    "HKLM32",
-                    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
-                ),
+                (HKEY_LOCAL_MACHINE, "HKLM32", r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"),
             ];
             let mut facts = Vec::new();
             for (hive, tag, path) in sources {
@@ -422,13 +388,12 @@ pub mod windows {
                     continue;
                 };
                 for (name, _) in key.enum_values().flatten() {
+                    // Blackbox's own entry is not a change to the system.
+                    if tag == "HKCU" && name == crate::system::RUN_VALUE {
+                        continue;
+                    }
                     let command = string(&key, &name).unwrap_or_default();
-                    facts.push(Fact::new(
-                        Category::Autostart,
-                        format!("{tag}:{name}"),
-                        name,
-                        command,
-                    ));
+                    facts.push(Fact::new(Category::Autostart, format!("{tag}:{name}"), name, command));
                 }
             }
             Ok(facts)

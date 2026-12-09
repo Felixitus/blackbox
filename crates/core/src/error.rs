@@ -11,10 +11,7 @@ pub enum Error {
     #[error("invalid configuration: {0}")]
     Config(String),
     #[error("collector `{collector}` failed: {message}")]
-    Collector {
-        collector: &'static str,
-        message: String,
-    },
+    Collector { collector: &'static str, message: String },
     #[error("frame capture: {0}")]
     Capture(String),
     #[error("{0}")]

@@ -52,9 +52,7 @@ pub fn library_folders(steam_root: &Path) -> Result<Vec<PathBuf>> {
     let vdf_path = steam_root.join("steamapps").join("libraryfolders.vdf");
     if vdf_path.is_file() {
         let text = fs::read_to_string(&vdf_path)?;
-        let root = vdf::parse(&text).map_err(|e| {
-            Error::Other(format!("{}: {e}", vdf_path.display()))
-        })?;
+        let root = vdf::parse(&text).map_err(|e| Error::Other(format!("{}: {e}", vdf_path.display())))?;
         if let Some(folders) = root.get("libraryfolders").and_then(vdf::Value::as_block) {
             for value in folders.values() {
                 let path = match value {
@@ -134,8 +132,7 @@ pub fn games_in_libraries(libraries: &[PathBuf]) -> Result<Vec<Game>> {
 pub fn clean_display_text(s: &str) -> String {
     s.chars()
         .filter(|c| {
-            !c.is_control()
-                && !matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
+            !c.is_control() && !matches!(*c as u32, 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2069 | 0xFEFF)
         })
         .collect::<String>()
         .trim()
@@ -200,11 +197,8 @@ mod tests {
             format!("\"libraryfolders\" {{ \"0\" {{ \"path\" \"{escaped}\" }} }}"),
         )
         .unwrap();
-        fs::write(
-            root.path().join("steamapps/appmanifest_730.acf"),
-            manifest("730", "Counter-Strike 2", "CS2", "111"),
-        )
-        .unwrap();
+        fs::write(root.path().join("steamapps/appmanifest_730.acf"), manifest("730", "Counter-Strike 2", "CS2", "111"))
+            .unwrap();
         fs::write(
             second.path().join("steamapps/appmanifest_892970.acf"),
             manifest("892970", "Valheim", "Valheim", "222"),

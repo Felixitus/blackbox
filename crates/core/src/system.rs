@@ -81,7 +81,9 @@ fn base64(bytes: &[u8]) -> String {
 /// encoded for `-EncodedCommand` (base64 of UTF-16LE).
 pub fn perf_log_users_script(user: &str) -> String {
     let script = format!(
-        "Add-LocalGroupMember -SID '{PERF_LOG_USERS_SID}' -Member '{}' -ErrorAction SilentlyContinue",
+        // Exit 0 when added or already a member, 2 on any other failure.
+        "try {{ Add-LocalGroupMember -SID '{PERF_LOG_USERS_SID}' -Member '{}' -ErrorAction Stop; exit 0 }} \
+         catch {{ if ($_.FullyQualifiedErrorId -like 'MemberExists*') {{ exit 0 }} else {{ exit 2 }} }}",
         user.replace('\'', "''")
     );
     let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
@@ -94,7 +96,9 @@ pub fn request_capture_rights() -> Result<()> {
     let who = hidden_command("whoami").output().map_err(|e| Error::Other(format!("whoami: {e}")))?;
     let user = String::from_utf8_lossy(&who.stdout).trim().to_string();
     if user.is_empty() {
-        return Err(Error::Other(crate::i18n::t("Benutzername konnte nicht ermittelt werden", "Could not determine the user name").into()));
+        return Err(Error::Other(
+            crate::i18n::t("Benutzername konnte nicht ermittelt werden", "Could not determine the user name").into(),
+        ));
     }
     let encoded = perf_log_users_script(&user);
     // The encoded script contains only base64 characters, so it is safe
@@ -104,17 +108,113 @@ pub fn request_capture_rights() -> Result<()> {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
+            // The elevated script's exit code is passed on; a declined UAC
+            // prompt makes Start-Process throw, which ends in exit 1.
             &format!(
-                "Start-Process powershell -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '-NoProfile','-EncodedCommand','{encoded}'"
+                "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-EncodedCommand','{encoded}'; exit $p.ExitCode }} catch {{ exit 1 }}"
             ),
         ])
         .status()
         .map_err(|e| Error::Other(crate::tr!("PowerShell konnte nicht gestartet werden: {e}", "PowerShell could not be started: {e}")))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(Error::Other(crate::i18n::t("Die Windows-Bestätigung wurde abgebrochen.", "The Windows confirmation was cancelled.").into()))
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(1) => Err(Error::Other(
+            crate::i18n::t("Die Windows-Bestätigung wurde abgebrochen.", "The Windows confirmation was cancelled.")
+                .into(),
+        )),
+        _ => Err(Error::Other(
+            crate::i18n::t(
+                "Windows konnte dich nicht zur Gruppe „Leistungsprotokollbenutzer“ hinzufügen.",
+                "Windows could not add you to the group \"Performance Log Users\".",
+            )
+            .into(),
+        )),
     }
+}
+
+/// Evaluate the output of the signature query: `<status>|<signer subject>`.
+pub fn parse_signature(output: &str) -> Option<String> {
+    let (status, subject) = output.trim().split_once('|')?;
+    (status.trim() == "Valid" && !subject.trim().is_empty()).then(|| subject.trim().to_string())
+}
+
+/// Subject of the valid Authenticode signature of `path`, if it has one.
+pub fn authenticode_signer(path: &std::path::Path) -> Option<String> {
+    // The path travels in an environment variable, never in the script text.
+    let out = hidden_command("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$s = Get-AuthenticodeSignature -LiteralPath $env:BLACKBOX_SIGNED_FILE; \"$($s.Status)|$($s.SignerCertificate.Subject)\"",
+        ])
+        .env("BLACKBOX_SIGNED_FILE", path)
+        .output()
+        .ok()?;
+    parse_signature(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Whether `path` carries a valid signature of Intel, the publisher of
+/// PresentMon. Blackbox executes that file, so a look-alike must not pass.
+pub fn is_signed_by_intel(path: &std::path::Path) -> bool {
+    authenticode_signer(path).is_some_and(|s| s.split(',').any(|part| part.trim() == "O=Intel Corporation"))
+}
+
+/// Whether this process runs with an elevated (administrator) token.
+pub fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ELEVATED.get_or_init(|| {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+            // SAFETY: the token handle is opened, queried into a struct of
+            // the size passed and closed again.
+            unsafe {
+                let mut token: HANDLE = std::ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                    return false;
+                }
+                let mut info = TOKEN_ELEVATION { TokenIsElevated: 0 };
+                let mut len = 0u32;
+                let ok = GetTokenInformation(
+                    token,
+                    TokenElevation,
+                    (&mut info as *mut TOKEN_ELEVATION).cast(),
+                    std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut len,
+                );
+                CloseHandle(token);
+                ok != 0 && info.TokenIsElevated != 0
+            }
+        })
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Whether Blackbox may start `presentmon`. Elevated, PresentMon runs with
+/// administrator rights, while its file (and the path in the settings) lie
+/// in folders the user can write to: any program of the user could swap it.
+/// So an elevated Blackbox starts it only with a valid Intel signature,
+/// checked again whenever the file changes.
+pub fn may_run_presentmon(presentmon: &std::path::Path) -> bool {
+    if !is_elevated() {
+        return true;
+    }
+    type Stamp = (u64, Option<std::time::SystemTime>);
+    static CHECKED: std::sync::Mutex<Vec<(std::path::PathBuf, Stamp, bool)>> = std::sync::Mutex::new(Vec::new());
+    let Ok(meta) = std::fs::metadata(presentmon) else { return false };
+    let stamp: Stamp = (meta.len(), meta.modified().ok());
+    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, ok)) = checked.iter().find(|(p, s, _)| p == presentmon && *s == stamp) {
+        return *ok;
+    }
+    let ok = is_signed_by_intel(presentmon);
+    checked.retain(|(p, _, _)| p != presentmon);
+    checked.push((presentmon.to_path_buf(), stamp, ok));
+    ok
 }
 
 /// Command line stored in the autostart entry.
@@ -155,7 +255,9 @@ pub fn read_run_entry(_key_path: &str, _name: &str) -> Option<String> {
 
 #[cfg(not(windows))]
 pub fn write_run_entry(_key_path: &str, _name: &str, _command: Option<&str>) -> Result<()> {
-    Err(Error::Other(crate::i18n::t("Autostart wird nur unter Windows unterstützt", "Autostart is only supported on Windows").into()))
+    Err(Error::Other(
+        crate::i18n::t("Autostart wird nur unter Windows unterstützt", "Autostart is only supported on Windows").into(),
+    ))
 }
 
 #[cfg(test)]
@@ -204,6 +306,27 @@ mod tests {
         let script = String::from_utf16(&decoded_utf16).unwrap();
         assert!(script.contains("-Member 'PC\\O''Brien'"));
         assert!(script.contains(PERF_LOG_USERS_SID));
+    }
+
+    #[test]
+    fn signature_output_is_evaluated() {
+        assert_eq!(
+            parse_signature("Valid|CN=Intel Corporation, O=Intel Corporation, S=California, C=US\r\n").as_deref(),
+            Some("CN=Intel Corporation, O=Intel Corporation, S=California, C=US")
+        );
+        assert_eq!(parse_signature("NotSigned|"), None);
+        assert_eq!(parse_signature("HashMismatch|CN=Intel Corporation, O=Intel Corporation"), None);
+        assert_eq!(parse_signature(""), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsigned_files_are_not_intel() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("PresentMon-fake.exe");
+        std::fs::write(&fake, b"MZ not really a program").unwrap();
+        assert!(!is_signed_by_intel(&fake));
+        assert!(!is_signed_by_intel(&dir.path().join("missing.exe")));
     }
 
     #[test]

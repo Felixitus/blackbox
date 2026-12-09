@@ -11,9 +11,11 @@ A flight recorder for your gaming PC. Blackbox answers the question
 - Detects performance drops compared with earlier sessions of the same game
   and lists the changes in between, most likely first – including programs
   that used noticeable CPU time only in the slow session.
-- Announces drops and possible settings resets with Windows notifications;
-  the matching report can be copied for forums or support without user names
-  or paths.
+- Announces drops, possible settings resets and changed critical game
+  settings (refresh rate, resolution, V-Sync, frame limit) with Windows
+  notifications – including a game set below the monitor's refresh rate.
+  The matching report can be copied for forums or support without user
+  names or paths.
 - **Loadout Vault:** backs up the settings files of your games whenever they
   change, detects possible resets after patches and restores earlier versions
   with one click – optionally only controls and gameplay options, leaving

@@ -33,9 +33,9 @@ impl Collector for Scripted {
 
 fn play(store: &Store, start: i64, frametime_ms: f64, stutter_share: f64) {
     let n = 20_000usize;
-    let stutters = (n as f64 * stutter_share) as usize;
-    let mut ft = vec![frametime_ms; n - stutters];
-    ft.extend(vec![frametime_ms * 4.0; stutters]);
+    // Slow frames are spread over the whole session, as real stutter is.
+    let every = if stutter_share > 0.0 { (1.0 / stutter_share).round() as usize } else { usize::MAX };
+    let ft: Vec<f64> = (0..n).map(|i| if i % every == every - 1 { frametime_ms * 4.0 } else { frametime_ms }).collect();
     let metrics = metrics_from_frametimes(&ft, 3000).unwrap();
     let id = store.start_session(GAME, "Counter-Strike 2", start).unwrap();
     store.finish_session(id, start + 1800, Some(&metrics), None).unwrap();
@@ -45,12 +45,8 @@ fn play(store: &Store, start: i64, frametime_ms: f64, stutter_share: f64) {
 fn driver_update_between_sessions_becomes_top_suspect() {
     let mut store = Store::open_in_memory().unwrap();
 
-    let gpu = Rc::new(RefCell::new(vec![Fact::new(
-        Category::GpuDriver,
-        "RX 7900 XTX",
-        "AMD Radeon RX 7900 XTX",
-        "32.0.1",
-    )]));
+    let gpu =
+        Rc::new(RefCell::new(vec![Fact::new(Category::GpuDriver, "RX 7900 XTX", "AMD Radeon RX 7900 XTX", "32.0.1")]));
     let builds = Rc::new(RefCell::new(vec![
         Fact::new(Category::GameBuild, GAME, "Counter-Strike 2", "100"),
         Fact::new(Category::GameBuild, "steam:570", "Dota 2", "500"),
@@ -92,9 +88,7 @@ fn driver_update_between_sessions_becomes_top_suspect() {
     assert!(low_change < -0.5);
     assert_eq!(last.last_good_at, Some(4 * day));
 
-    let changes = store
-        .changes_between(last.last_good_at.unwrap(), sessions.last().unwrap().started_at)
-        .unwrap();
+    let changes = store.changes_between(last.last_good_at.unwrap(), sessions.last().unwrap().started_at).unwrap();
     let suspects = rank_suspects(&changes, GAME);
     let labels: Vec<_> = suspects.iter().map(|s| s.change.label.as_str()).collect();
     // The Dota 2 patch is irrelevant for CS2 and must be gone.

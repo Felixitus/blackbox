@@ -52,9 +52,7 @@ pub fn exe_timestamp(dir: &Path) -> Option<String> {
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() && depth > 0 {
                 walk(&e.path(), depth - 1, budget, newest);
-            } else if ft.is_file()
-                && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
-            {
+            } else if ft.is_file() && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
                 if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
                     if newest.is_none_or(|n| m > n) {
                         *newest = Some(m);
@@ -115,7 +113,8 @@ fn epic_games(manifest_dir: &Path) -> Vec<Game> {
 }
 
 fn epic_manifest_dir() -> PathBuf {
-    let program_data = std::env::var_os("PROGRAMDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    let program_data =
+        std::env::var_os("PROGRAMDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     program_data.join(r"Epic\EpicGamesLauncher\Data\Manifests")
 }
 
@@ -133,8 +132,15 @@ pub struct UninstallEntry {
 
 /// Launcher applications and runtimes that are not games.
 const NOT_GAMES: &[&str] = &[
-    "battle.net", "ea app", "origin", "ubisoft connect", "riot client", "epic games launcher",
-    "rockstar games launcher", "rockstar games sdk", "epic online services",
+    "battle.net",
+    "ea app",
+    "origin",
+    "ubisoft connect",
+    "riot client",
+    "epic games launcher",
+    "rockstar games launcher",
+    "rockstar games sdk",
+    "epic online services",
 ];
 
 /// Map an uninstall entry to a game of a supported launcher.
@@ -222,7 +228,8 @@ fn gog_games() -> Vec<Game> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
     use winreg::RegKey;
 
-    let Ok(root) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(r"SOFTWARE\WOW6432Node\GOG.com\Games", KEY_READ)
+    let Ok(root) =
+        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(r"SOFTWARE\WOW6432Node\GOG.com\Games", KEY_READ)
     else {
         return Vec::new();
     };
@@ -319,10 +326,19 @@ mod tests {
     #[test]
     fn uninstall_entries_map_to_launchers() {
         let cases = [
-            (entry("Uplay Install 635", "Tom Clancy's Rainbow Six Siege X", "Ubisoft Montreal", "E:/ubi/R6/"), Some("ubisoft:635")),
-            (entry("Riot Game valorant.live", "VALORANT", "Riot Games, Inc", "C:/Riot Games/VALORANT/live"), Some("riot:valorant.live")),
+            (
+                entry("Uplay Install 635", "Tom Clancy's Rainbow Six Siege X", "Ubisoft Montreal", "E:/ubi/R6/"),
+                Some("ubisoft:635"),
+            ),
+            (
+                entry("Riot Game valorant.live", "VALORANT", "Riot Games, Inc", "C:/Riot Games/VALORANT/live"),
+                Some("riot:valorant.live"),
+            ),
             (entry("Riot Game Riot_Client.", "Riot Client ", "Riot Games, Inc", "C:/Riot Games/Riot Client"), None),
-            (entry("{335B50BC-6130}", "Battlefield™ 1", "Electronic Arts", r"E:\Battlefield 1\"), Some("ea:335B50BC-6130")),
+            (
+                entry("{335B50BC-6130}", "Battlefield™ 1", "Electronic Arts", r"E:\Battlefield 1\"),
+                Some("ea:335B50BC-6130"),
+            ),
             (entry("{C2622085}", "EA app", "Electronic Arts", r"C:\EA"), None),
             (entry("Overwatch", "Overwatch", "Blizzard Entertainment", r"C:\Games\Overwatch"), Some("bnet:Overwatch")),
             (entry("Battle.net", "Battle.net", "Blizzard Entertainment", r"C:\Battle.net"), None),
@@ -341,10 +357,25 @@ mod tests {
         fs::create_dir_all(dir.path().join("bin")).unwrap();
         fs::write(dir.path().join("bin/game.exe"), b"x").unwrap();
         let path = dir.path().to_string_lossy().into_owned();
-        let steam = vec![Game { id: "steam:1".into(), name: "FC 26".into(), install_dir: format!("{path}\\"), build_id: "7".into() }];
+        let steam = vec![Game {
+            id: "steam:1".into(),
+            name: "FC 26".into(),
+            install_dir: format!("{path}\\"),
+            build_id: "7".into(),
+        }];
         let ea = vec![
-            Game { id: "ea:a".into(), name: "FC 26".into(), install_dir: path.replace('\\', "/"), build_id: String::new() },
-            Game { id: "ea:b".into(), name: "Other".into(), install_dir: path.clone() + "\\bin", build_id: String::new() },
+            Game {
+                id: "ea:a".into(),
+                name: "FC 26".into(),
+                install_dir: path.replace('\\', "/"),
+                build_id: String::new(),
+            },
+            Game {
+                id: "ea:b".into(),
+                name: "Other".into(),
+                install_dir: path.clone() + "\\bin",
+                build_id: String::new(),
+            },
         ];
         let merged = merge(vec![steam, ea]);
         let ids: Vec<_> = merged.iter().map(|g| g.id.as_str()).collect();

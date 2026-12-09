@@ -34,35 +34,166 @@ impl KeyClass {
 }
 
 const PERSONAL_MARKERS: &[&str] = &[
-    "bind", "key", "sensitivity", "mouse", "invert", "volume", "audio", "sound", "snd_", "voice", "music",
-    "crosshair", "language", "subtitle", "hud", "fov", "gameplay", "control", "gamepad", "controller",
+    "bind",
+    "key",
+    "sensitivity",
+    "mouse",
+    "invert",
+    "volume",
+    "audio",
+    "sound",
+    "snd_",
+    "voice",
+    "music",
+    "crosshair",
+    "language",
+    "subtitle",
+    "hud",
+    "fov",
+    "gameplay",
+    "control",
+    "gamepad",
+    "controller",
 ];
 
 const DISPLAY_MARKERS: &[&str] = &[
-    "resolution", "defaultres", "screenwidth", "screenheight", "refresh", "fullscreen", "windowmode",
-    "window_mode", "displaymode", "monitor", "adapter", "windowpos", "lastconfirmed", "desiredscreen",
-    "aspectratio", "aspect_ratio", "hdr",
+    "resolution",
+    "defaultres",
+    "screenwidth",
+    "screenheight",
+    "refresh",
+    "fullscreen",
+    "windowmode",
+    "window_mode",
+    "displaymode",
+    "monitor",
+    "adapter",
+    "windowpos",
+    "lastconfirmed",
+    "desiredscreen",
+    "aspectratio",
+    "aspect_ratio",
+    "hdr",
 ];
 
 const GRAPHICS_MARKERS: &[&str] = &[
-    "quality", "shadow", "texture", "aniso", "antialias", "msaa", "fxaa", "taa", "dlss", "fsr", "xess",
-    "upscal", "sharpen", "vsync", "framerate", "fps", "lod", "viewdistance", "foliage", "effects",
-    "postprocess", "reflection", "ssao", "ambientocclusion", "bloom", "motionblur", "raytrac", "dof",
-    "depthoffield", "screenpercentage", "shader", "tessellation", "volumetric", "detail", "preset",
-    "nvidia_reflex", "low_latency", "graphics",
+    "quality",
+    "shadow",
+    "texture",
+    "aniso",
+    "antialias",
+    "msaa",
+    "fxaa",
+    "taa",
+    "dlss",
+    "fsr",
+    "xess",
+    "upscal",
+    "sharpen",
+    "vsync",
+    "framerate",
+    "fps",
+    "lod",
+    "viewdistance",
+    "foliage",
+    "effects",
+    "postprocess",
+    "reflection",
+    "ssao",
+    "ambientocclusion",
+    "bloom",
+    "motionblur",
+    "raytrac",
+    "dof",
+    "depthoffield",
+    "screenpercentage",
+    "shader",
+    "tessellation",
+    "volumetric",
+    "detail",
+    "preset",
+    "nvidia_reflex",
+    "low_latency",
+    "graphics",
 ];
 
 const GRAPHICS_PREFIXES: &[&str] = &["r.", "sg.", "r_", "mat_", "gpu_"];
 
-/// Classify a flattened setting key (as produced by `parse`).
-pub fn classify(key: &str) -> KeyClass {
+/// The setting name of a flattened key, lower case: the last path segment,
+/// without a "[Section] " or "setting." prefix and without a duplicate counter.
+pub fn setting_name(key: &str) -> String {
     let lower = key.to_lowercase();
-    // The setting name is the last path segment, without a "[Section] " or
-    // "setting." prefix and without a duplicate counter.
     let name = lower.rsplit(['/', ']']).next().unwrap_or(&lower).trim();
     let name = name.split(" #").next().unwrap_or(name);
     let name = name.strip_prefix("setting.").unwrap_or(name);
-    let name = name.strip_prefix("convars/").unwrap_or(name);
+    name.strip_prefix("convars/").unwrap_or(name).to_string()
+}
+
+/// Settings whose change alone can wreck how a game runs: refresh rate,
+/// resolution, window mode, V-Sync and frame limits. A reset often touches
+/// only a handful of settings, so these are reported whenever they change
+/// and never treated as values a game rewrites on its own.
+const CRITICAL_MARKERS: &[&str] = &[
+    "refresh",
+    "resolution",
+    "defaultres",
+    "screenwidth",
+    "screenheight",
+    "desiredscreen",
+    "fullscreen",
+    "windowmode",
+    "window_mode",
+    "displaymode",
+    "vsync",
+    "fps_max",
+    "maxfps",
+    "max_fps",
+    "fpslimit",
+    "fps_limit",
+    "frameratelimit",
+    "framerate_limit",
+    "maxframerate",
+];
+
+pub fn is_critical(key: &str) -> bool {
+    let name = setting_name(key);
+    // "fps_max_ui" and similar menu limits do not affect gameplay.
+    !name.contains("_ui") && !name.contains("menu") && CRITICAL_MARKERS.iter().any(|m| name.contains(m))
+}
+
+/// Refresh rate a game is set to, read from one of its config files.
+/// Understands a plain value (`RefreshRate=144`) and a numerator /
+/// denominator pair (`refreshrate_numerator` / `_denominator`, Source 2).
+pub fn configured_refresh_hz(entries: &parse::Entries) -> Option<f64> {
+    let mut plain = None;
+    let (mut num, mut den) = (None, None);
+    for (key, value) in entries {
+        let name = setting_name(key);
+        if !name.contains("refresh") || name.contains("_ui") {
+            continue;
+        }
+        let Ok(v) = value.trim().trim_matches('"').parse::<f64>() else { continue };
+        if name.contains("numerator") {
+            num = Some(v);
+        } else if name.contains("denominator") {
+            den = Some(v);
+        } else {
+            plain = Some(v);
+        }
+    }
+    let hz = match (num, den) {
+        (Some(n), Some(d)) if d > 0.0 => n / d,
+        (Some(n), None) => n,
+        _ => plain?,
+    };
+    // 0 means "use the desktop rate" in many games.
+    (hz.is_finite() && hz >= 1.0).then_some(hz)
+}
+
+/// Classify a flattened setting key (as produced by `parse`).
+pub fn classify(key: &str) -> KeyClass {
+    let name = setting_name(key);
+    let name = name.as_str();
 
     if PERSONAL_MARKERS.iter().any(|m| name.contains(m)) {
         return KeyClass::Personal;
@@ -185,7 +316,11 @@ fn kv_lines(text: &str) -> Vec<Option<ValueLine>> {
             match spans.len() {
                 1 => {
                     let name = line[spans[0].0..spans[0].1].to_lowercase();
-                    if opens { stack.push(name) } else { pending = Some(name) }
+                    if opens {
+                        stack.push(name)
+                    } else {
+                        pending = Some(name)
+                    }
                     None
                 }
                 n if n >= 2 && !line.contains('\\') => {
@@ -308,6 +443,38 @@ mod tests {
         for (key, expected) in cases {
             assert_eq!(classify(key), expected, "{key}");
         }
+    }
+
+    #[test]
+    fn critical_settings() {
+        for key in [
+            "setting.refreshrate_numerator",
+            "setting.defaultres",
+            "setting.fullscreen",
+            "setting.mat_vsync",
+            "convars/fps_max",
+            "[/Script/Engine.GameUserSettings] FrameRateLimit",
+            "[/Script/Engine.GameUserSettings] ResolutionSizeX",
+        ] {
+            assert!(is_critical(key), "{key}");
+        }
+        for key in ["convars/fps_max_ui", "convars/sensitivity", "setting.shaderquality", "bind w"] {
+            assert!(!is_critical(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn refresh_rate_of_a_game() {
+        let e = |pairs: &[(&str, &str)]| -> parse::Entries {
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let cs2 = e(&[("setting.refreshrate_numerator", "60"), ("setting.refreshrate_denominator", "1")]);
+        assert_eq!(configured_refresh_hz(&cs2), Some(60.0));
+        let ntsc = e(&[("setting.refreshrate_numerator", "143856"), ("setting.refreshrate_denominator", "1000")]);
+        assert!((configured_refresh_hz(&ntsc).unwrap() - 143.856).abs() < 1e-9);
+        assert_eq!(configured_refresh_hz(&e(&[("[Display] RefreshRate", "144")])), Some(144.0));
+        assert_eq!(configured_refresh_hz(&e(&[("[Display] RefreshRate", "0")])), None, "0 = desktop rate");
+        assert_eq!(configured_refresh_hz(&e(&[("convars/sensitivity", "2")])), None);
     }
 
     #[test]

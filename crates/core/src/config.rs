@@ -20,6 +20,10 @@ pub struct Config {
     pub poll_interval_secs: u64,
     /// Sessions with fewer captured frames get no metrics.
     pub min_frames: usize,
+    /// Sessions with less gameplay (foreground, typical frame rate) get no metrics.
+    pub min_active_secs: u64,
+    /// Count only frames presented while the game is the foreground window.
+    pub foreground_only: bool,
     /// Library entries that are not games and must not open sessions
     /// (they often run permanently in the background).
     pub ignored_game_ids: Vec<String>,
@@ -32,6 +36,10 @@ pub struct Config {
     pub notifications: bool,
     /// `auto` (Windows display language), `de` or `en`.
     pub language: String,
+    /// Start at sign-in, as last chosen in the app (`None` = never chosen).
+    /// Installer updates delete the autostart entry; the app restores it
+    /// from this setting.
+    pub autostart: Option<bool>,
 }
 
 impl Default for Config {
@@ -41,6 +49,8 @@ impl Default for Config {
             scan_interval_secs: 900,
             poll_interval_secs: 5,
             min_frames: 3000,
+            min_active_secs: 300,
+            foreground_only: true,
             ignored_game_ids: vec![
                 "steam:431960".into(), // Wallpaper Engine
                 "steam:629520".into(), // Soundpad
@@ -49,6 +59,7 @@ impl Default for Config {
             vault_custom_paths: BTreeMap::new(),
             notifications: true,
             language: "auto".into(),
+            autostart: None,
         }
     }
 }
@@ -81,11 +92,7 @@ pub fn bundled_presentmon() -> Option<PathBuf> {
 }
 
 fn bundled_presentmon_near(dir: &Path) -> Option<PathBuf> {
-    [Some(dir), dir.parent()]
-        .into_iter()
-        .flatten()
-        .map(|d| d.join(BUNDLED_PRESENTMON))
-        .find(|p| p.is_file())
+    [Some(dir), dir.parent()].into_iter().flatten().map(|d| d.join(BUNDLED_PRESENTMON)).find(|p| p.is_file())
 }
 
 impl Config {
@@ -122,9 +129,15 @@ impl Config {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(self)
-            .map_err(|e| Error::Config(e.to_string()))?;
-        fs::write(path, text)?;
+        let text = serde_json::to_string_pretty(self).map_err(|e| Error::Config(e.to_string()))?;
+        // Write a sibling file and swap it in: a reader (the background
+        // service) or a crash never sees a half-written configuration.
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, text)?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -175,12 +188,35 @@ mod tests {
         let path = dir.path().join("sub/config.json");
         assert_eq!(Config::load(&path).unwrap(), Config::default());
 
-        let cfg = Config {
-            presentmon_path: Some(PathBuf::from(r"C:\Tools\PresentMon.exe")),
-            ..Config::default()
-        };
+        let cfg = Config { presentmon_path: Some(PathBuf::from(r"C:\Tools\PresentMon.exe")), ..Config::default() };
         cfg.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), cfg);
+        // Saving over an existing file replaces it and leaves no temp file.
+        let cfg = Config { notifications: !cfg.notifications, ..cfg };
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), cfg);
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn readers_never_see_a_half_written_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        Config::default().save(&path).unwrap();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..300 {
+                let cfg = Config {
+                    ignored_game_ids: (0..i % 50).map(|n| format!("steam:{n}")).collect(),
+                    ..Config::default()
+                };
+                cfg.save(&writer_path).unwrap();
+            }
+        });
+        while !writer.is_finished() {
+            Config::load(&path).expect("a reader saw a broken file");
+        }
+        writer.join().unwrap();
     }
 
     #[test]
@@ -203,7 +239,10 @@ mod tests {
         assert_eq!(cfg.resolve_presentmon(), Some(PresentMonSource::Configured(exe)));
         // A missing configured file falls back to the bundled copy (none in tests).
         let gone = Config { presentmon_path: Some(dir.path().join("nope.exe")), ..Config::default() };
-        assert_eq!(gone.resolve_presentmon().map(|s| matches!(s, PresentMonSource::Bundled(_))), bundled_presentmon().map(|_| true));
+        assert_eq!(
+            gone.resolve_presentmon().map(|s| matches!(s, PresentMonSource::Bundled(_))),
+            bundled_presentmon().map(|_| true)
+        );
     }
 
     #[test]

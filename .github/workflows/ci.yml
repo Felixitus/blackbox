@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # The app's build script checks that the installer resources exist.
+      # PresentMon and the release CLI are only fetched/built for `tauri build`,
+      # so empty stand-ins let the workspace compile and test here.
+      - name: Stand-ins for installer resources
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force app/src-tauri/vendor, target/release | Out-Null
+          foreach ($f in 'app/src-tauri/vendor/PresentMon.exe', 'target/release/blackbox.exe') {
+            if (-not (Test-Path $f)) { New-Item -ItemType File $f | Out-Null }
+          }
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --workspace
+      - name: UI scripts parse
+        run: |
+          node --check app/ui/app.js
+          node --check app/ui/demo.js

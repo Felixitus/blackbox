@@ -45,11 +45,32 @@ behave the same.
    change is backed up and written to the journal as a `GameConfig` event.
 3. **Session.** `Monitor::poll` checks the process list. If a process runs
    from the install folder of a known game, a session begins and PresentMon
-   is started. When the game ends, the CSV is condensed into figures and
-   deleted.
+   is started, limited to the game's executables (`--process_name`). If the
+   game starts another executable (launcher → game), PresentMon is restarted
+   and writes a further part; the parts are joined on the common clock. When
+   the game ends, the parts are condensed into figures and deleted.
 4. **Analysis.** `analyze_sessions` compares every session with the median
    of up to five earlier good sessions of the same game. For a drop,
    `report::suspects_for` returns the changes since the last good session.
+
+## Frame capture
+
+- **Time base.** PresentMon runs with `--qpc_time_ms`: frame times are on the
+  Windows performance counter (`QueryPerformanceCounter`). The monitor stamps
+  its foreground samples with the same clock (`monitor::qpc_ms`), so "only
+  frames while the game was in the foreground" lines up exactly, independent
+  of the game's load time. The reader also understands the column names of
+  older PresentMon versions and files without a time column; without a
+  shared clock the foreground filter is skipped and the session note says so.
+- **Memory.** Frames are kept as two `f32` (time relative to the first frame
+  and frame time, 8 bytes); the figures are computed in two passes without
+  copies. A six-hour session needs well under 200 MB.
+- **Leftovers.** PresentMon is placed in a Windows job object that ends it
+  together with Blackbox, however Blackbox ends. On start, Blackbox ends a
+  capture session left over from a crash and deletes old raw files.
+- **Rights.** Elevated, PresentMon is only started with a valid Intel
+  signature (`system::may_run_presentmon`), checked again when the file
+  changes: the file lies in a folder the user can write to.
 
 ## Loadout Vault (`vault`)
 
@@ -78,6 +99,16 @@ settings and at least 30 % of all settings differ at once, or if the game was
 updated since the last backup and at least 3 settings differ. Pure formatting
 changes (same settings) are backed up silently.
 
+**Volatile and critical settings.** A setting that changed in at least 3
+earlier versions and in at least half of all changes of its file is
+*volatile* (counters, last-used state) and no longer counted. *Critical*
+settings (`selective::is_critical`: refresh rate, resolution, window mode,
+V-Sync, frame limits) are never volatile and always reported, with old and
+new value in the journal code (`crit=…`). The refresh rate set in the new
+version (`selective::configured_refresh_hz`) is compared with the primary
+monitor; a game set more than 1 Hz below it is noted (`hz=60/480`). Both
+trigger a notification even below the reset thresholds.
+
 **Restore.** Before writing back, the current version is backed up if it is
 not yet. Writing goes through a temporary file followed by a rename. If the
 game is running, the restore is refused, because the game would overwrite the
@@ -101,8 +132,11 @@ account never end up in the files of another.
 **Valve dialects.** Steam escapes backslashes (`"D:\\Lib"`), many games
 write them literally (`"Key" "\"`). The parser tries both readings.
 
-**Retention.** Up to 50 versions per file; older ones are deleted together
-with copies that are no longer needed. Files over 2 MB are not backed up.
+**Retention.** Up to 50 versions per file, plus the baseline and the last 20
+pairs of "possible reset or critical change" and the version before it;
+older ones are deleted together with copies that are no longer needed. A
+change of volatile settings only updates the previous such version instead
+of adding one. Files over 2 MB are not backed up.
 
 ## Design decisions
 
@@ -112,7 +146,12 @@ with copies that are no longer needed. Files over 2 MB are not backed up.
   skipped for that scan. A read error never shows up as "everything was
   removed".
 - **Robust thresholds.** A drop must be at least 10 % (average FPS) or 15 %
-  (1 % low) *and* exceed three times the usual spread of the game.
+  (1 % low) *and* exceed three times the usual spread of the game. Stutters
+  count too: at least twice the usual rate, at least 3 more per minute and
+  above three times the spread.
+- **Counter-tests need two sessions.** The first two measured sessions after
+  an undone change decide (confirmed, not the cause, unclear); one session
+  alone is shown as provisional.
 - **Drops do not become the new normal.** Sessions flagged as drops do not
   enter the baseline.
 - **Suspect window.** System changes count up to the session start. Changes
@@ -120,6 +159,30 @@ with copies that are no longer needed. Files over 2 MB are not backed up.
   games reset their settings while starting.
 - **Raw data is discarded.** Only figures are stored; frame captures can be
   hundreds of MB.
+- **Replaced updates are noise.** A Windows update that disappears while one
+  with a higher KB number is installed is journaled as replaced and is no
+  suspect.
+- **Displays by hardware id.** Monitors are keyed by the model code and
+  instance from their device interface name, not by `\\.\DISPLAYn`;
+  entries missing from a scan (monitor switched off) are kept, not removed
+  (`Category::keeps_missing`).
+
+## Concurrency and storage
+
+- The background service and the window's commands use the database at the
+  same time. Write transactions that read first take the write lock up
+  front (`BEGIN IMMEDIATE`), so they wait for the busy timeout instead of
+  failing with "database is locked". Migrations run once per layout version
+  (`SCHEMA_VERSION`, currently 4) inside one transaction; an up-to-date
+  database is only read when opened.
+- Tauri commands that touch files, the database or other processes are
+  `async` and run on worker threads, so the window stays responsive.
+  Load-change-save of the configuration is serialised by a lock.
+- `config.json` is written to a temporary file and renamed. A damaged file
+  does not lock the window: defaults are used and the window offers a reset
+  that keeps the damaged file.
+- The window does not rebuild while it is hidden in the notification area;
+  it catches up when shown.
 
 ## Languages
 
@@ -166,6 +229,7 @@ monitor reads the CPU list once at start.
 | Unit tests | every module, including parsers, thresholds, merging, migration of old databases |
 | `crates/core/tests/pipeline.rs` | scan → journal → drop → suspects |
 | `crates/core/tests/capture.rs` | game detected → PresentMon stand-in (`examples/fake_presentmon.rs`, CSV in the 2.6 layout) → figures; a real CPU-heavy background program is measured; PresentMon without rights; session too short |
+| `crates/core/tests/real_presentmon.rs` | manual (`--ignored`): a session against the real PresentMon |
 | `crates/cli/tests/cli.rs` | the real `blackbox` program with a test data directory: import, analysis, exclusion, report, exit codes, both languages |
 
 ## Limits
@@ -189,7 +253,9 @@ monitor reads the CPU list once at start.
   (language-independent), whether it runs elevated or the account is in
   "Performance Log Users" (S-1-5-32-559). Setting it up starts, after a
   Windows confirmation, a PowerShell script with `Add-LocalGroupMember`; the
-  user name is escaped and the script is passed Base64-encoded.
+  user name is escaped and the script is passed Base64-encoded. Its exit code
+  tells apart success (or already a member), a declined confirmation and a
+  failure.
 - **Installer:** Tauri NSIS, per-user install. The command line tool lives in
   the `cli` subfolder so it does not collide with the debug CLI of the same
   name in the build folder; the bundled PresentMon is looked for next to the
@@ -202,11 +268,13 @@ monitor reads the CPU list once at start.
 - No network access, no telemetry.
 - Database, backups and configuration live in the user profile.
 - PresentMon is bundled: pinned version 2.6.0, checked at build time against
-  a fixed SHA-256 checksum (signed by Intel). The app itself downloads
+  a fixed SHA-256 checksum (signed by Intel). When Blackbox runs elevated,
+  the signature is checked again before PresentMon is started. The app itself downloads
   nothing. It is started without a shell and with fixed arguments, either
   the own path from the settings (only files named `PresentMon*.exe`) or the
   copy next to the executable.
 - SQL only through bound parameters.
+- Profile files over 16 MB are refused on import.
 - The interface sets content only through `textContent` (no `innerHTML`); a
   Content Security Policy allows only its own scripts.
 - Invisible control characters (bidi overrides, zero-width characters) are

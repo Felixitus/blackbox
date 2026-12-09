@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
-blackbox-core = { version = "0.1.0", path = "../core" }
+blackbox-core = { path = "../core" }
 chrono = "0.4.45"
 clap = { version = "4.6.7", features = ["derive"] }
 ctrlc = "3.5.2"

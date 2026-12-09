@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "blackbox-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blackbox-core",
  "serde",
@@ -339,7 +339,7 @@ dependencies = [
 
 [[package]]
 name = "blackbox-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blackbox-core",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "blackbox-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "csv",
@@ -368,6 +368,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 

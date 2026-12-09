@@ -163,7 +163,9 @@ fn steam_userdata_files(game: &Game, dirs: &KnownDirs) -> Vec<(PathBuf, Option<S
     per_account
         .into_iter()
         .flat_map(|(account, files)| {
-            let label = several.then(|| names.get(&account).cloned().unwrap_or_else(|| format!("Konto {account}")));
+            // Stored labels are rewritten on every check, so the fallback must
+            // not depend on the language: the numeric account id.
+            let label = several.then(|| names.get(&account).cloned().unwrap_or_else(|| format!("ID {account}")));
             files.into_iter().map(move |f| (f, label.clone()))
         })
         .collect()
@@ -181,11 +183,7 @@ fn custom_files(entries: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// All config files of the given games that exist right now.
-pub fn tracked_files(
-    games: &[Game],
-    dirs: &KnownDirs,
-    custom: &BTreeMap<String, Vec<PathBuf>>,
-) -> Vec<TrackedFile> {
+pub fn tracked_files(games: &[Game], dirs: &KnownDirs, custom: &BTreeMap<String, Vec<PathBuf>>) -> Vec<TrackedFile> {
     let mut out: Vec<TrackedFile> = Vec::new();
     for game in games {
         let mut paths: Vec<(PathBuf, Option<String>)> =
@@ -231,7 +229,8 @@ mod tests {
     }
 
     fn names(files: &[TrackedFile]) -> Vec<String> {
-        let mut v: Vec<String> = files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<String> =
+            files.iter().map(|f| f.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
         v.sort();
         v
     }
@@ -266,8 +265,14 @@ mod tests {
     fn finds_source2_userdata_and_skips_copies() {
         let root = tempfile::tempdir().unwrap();
         let cfg = root.path().join("userdata/123/730/local/cfg");
-        for f in ["cs2_video.txt", "cs2_video.txt.bak", "cs2_user_keys_0_slot0.vcfg",
-                  "cs2_user_keys_0_slot0.vcfg_lastclouded", "cs2_video_tools.txt", "trustedlaunch.cfg"] {
+        for f in [
+            "cs2_video.txt",
+            "cs2_video.txt.bak",
+            "cs2_user_keys_0_slot0.vcfg",
+            "cs2_user_keys_0_slot0.vcfg_lastclouded",
+            "cs2_video_tools.txt",
+            "trustedlaunch.cfg",
+        ] {
             touch(&cfg.join(f));
         }
         let remote = root.path().join("userdata/123/730/remote/cfg");
@@ -287,9 +292,10 @@ mod tests {
         )
         .unwrap();
         let files = tracked_files(&[game("steam:730", root.path())], &dirs, &BTreeMap::new());
-        let mut labels: Vec<_> = files.iter().filter(|f| f.label.starts_with("cs2_video")).map(|f| f.label.clone()).collect();
+        let mut labels: Vec<_> =
+            files.iter().filter(|f| f.label.starts_with("cs2_video")).map(|f| f.label.clone()).collect();
         labels.sort();
-        assert_eq!(labels, vec!["cs2_video.txt · Konto 456", "cs2_video.txt · Main"]);
+        assert_eq!(labels, vec!["cs2_video.txt · ID 456", "cs2_video.txt · Main"]);
     }
 
     #[test]

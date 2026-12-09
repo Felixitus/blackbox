@@ -3,13 +3,11 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use crate::error::Result;
 use crate::load::ProcessLoad;
-use crate::model::{
-    Category, ChangeEvent, ChangeKind, Fact, Session, SessionMetrics, Timestamp,
-};
+use crate::model::{Category, ChangeEvent, ChangeKind, CounterTest, Fact, Session, SessionMetrics, Timestamp};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS state (
@@ -46,9 +44,18 @@ CREATE TABLE IF NOT EXISTS sessions (
     p01_low_fps   REAL,
     median_ft_ms  REAL,
     stutters_min  REAL,
+    active_secs   REAL,
     capture_note  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_game ON sessions(game_id, started_at);
+CREATE TABLE IF NOT EXISTS countertests (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    category   TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    label      TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS session_processes (
     session_id INTEGER NOT NULL,
     name       TEXT NOT NULL,
@@ -67,6 +74,36 @@ struct Diff {
     new_value: Option<String>,
 }
 
+/// Version of the database layout, stored in SQLite's `user_version`.
+/// Version 3 changes no tables: it marks that the migrations below ran, so
+/// they no longer write to the database on every start. Version 4 identifies
+/// displays by their monitor instead of the Windows display number.
+pub const SCHEMA_VERSION: i64 = 4;
+
+/// Journal value of a removed Windows update that a newer installed update
+/// replaced. Such removals are no suspects.
+pub const SUPERSEDED: &str = "superseded";
+
+/// `KB5066835` -> 5066835
+fn kb_number(key: &str) -> Option<u64> {
+    key.strip_prefix("KB")?.parse().ok()
+}
+
+/// How long a connection waits for another one's write lock.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Read the layout version and refuse databases of newer releases.
+fn check_version(conn: &Connection) -> Result<i64> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(crate::error::Error::Other(crate::tr!(
+            "Die Datenbank stammt von einer neueren Blackbox-Version ({version}). Bitte Blackbox aktualisieren.",
+            "The database was written by a newer Blackbox version ({version}). Please update Blackbox."
+        )));
+    }
+    Ok(version)
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -77,6 +114,10 @@ impl Store {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        // The background service and the window's commands use the database
+        // at the same time; a writer waits for the other instead of failing
+        // with "database is locked".
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         Self::init(conn)
     }
@@ -85,12 +126,40 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Store> {
-        conn.execute_batch(SCHEMA)?;
-        // Columns added after the first release; existing databases get them here.
-        add_column_if_missing(&conn, "sessions", "excluded", "INTEGER NOT NULL DEFAULT 0")?;
-        add_column_if_missing(&conn, "sessions", "load_samples", "INTEGER")?;
-        migrate_value_codes(&conn)?;
+    fn init(mut conn: Connection) -> Result<Store> {
+        // An up-to-date database is only read here: opening it takes no write
+        // lock, so it never waits for (or blocks) the other connections.
+        if check_version(&conn)? == SCHEMA_VERSION {
+            return Ok(Store { conn });
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Another connection may have migrated while this one waited.
+        let version = check_version(&tx)?;
+        if version < SCHEMA_VERSION {
+            tx.execute_batch(SCHEMA)?;
+            // Every step is idempotent, so a database of any earlier version
+            // (including the unversioned first releases) is brought up to date.
+            add_column_if_missing(&tx, "sessions", "excluded", "INTEGER NOT NULL DEFAULT 0")?;
+            add_column_if_missing(&tx, "sessions", "load_samples", "INTEGER")?;
+            add_column_if_missing(&tx, "sessions", "active_secs", "REAL")?;
+            add_column_if_missing(&tx, "sessions", "rebaseline", "INTEGER NOT NULL DEFAULT 0")?;
+            migrate_value_codes(&tx)?;
+            if version < 2 {
+                // Version 2 measures only foreground gameplay. Older figures
+                // averaged menus and background time and are not comparable.
+                tx.execute("UPDATE sessions SET excluded = 1 WHERE frames IS NOT NULL AND active_secs IS NULL", [])?;
+            }
+            if version < 4 {
+                // Display entries were keyed by the Windows display number
+                // (DISPLAYn), which changes after reboots. Dropping them with
+                // their baseline lets the next scan record the new keys silently.
+                tx.execute_batch(
+                    "DELETE FROM state WHERE category = 'display'; DELETE FROM baseline WHERE category = 'display';",
+                )?;
+            }
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        tx.commit()?;
         Ok(Store { conn })
     }
 
@@ -99,30 +168,21 @@ impl Store {
     /// Replace the stored state of `category` with `facts` and journal every
     /// difference. The very first scan of a category only establishes the
     /// baseline and produces no change events.
-    pub fn apply_scan(
-        &mut self,
-        category: Category,
-        facts: &[Fact],
-        now: Timestamp,
-    ) -> Result<Vec<ChangeEvent>> {
-        let tx = self.conn.transaction()?;
+    pub fn apply_scan(&mut self, category: Category, facts: &[Fact], now: Timestamp) -> Result<Vec<ChangeEvent>> {
+        // Take the write lock up front: a transaction that reads first and writes
+        // later fails at once (SQLITE_BUSY) if the window wrote in between,
+        // without waiting for the busy timeout.
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let cat = category.as_str();
 
-        let has_baseline: bool = tx
-            .query_row(
-                "SELECT 1 FROM baseline WHERE category = ?1",
-                [cat],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
+        let has_baseline: bool =
+            tx.query_row("SELECT 1 FROM baseline WHERE category = ?1", [cat], |_| Ok(())).optional()?.is_some();
 
         let mut old: HashMap<String, (String, String)> = HashMap::new();
         {
             let mut stmt = tx.prepare("SELECT key, label, value FROM state WHERE category = ?1")?;
-            let rows = stmt.query_map([cat], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
-            })?;
+            let rows = stmt
+                .query_map([cat], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
             for row in rows {
                 let (k, l, v) = row?;
                 old.insert(k, (l, v));
@@ -150,24 +210,31 @@ impl Store {
                 Some(_) => {}
             }
         }
+        let mut kept: Vec<(String, String, String)> = Vec::new();
+        let newest_kb = facts.iter().filter_map(|f| kb_number(&f.key)).max();
         for (key, (label, value)) in old {
-            diffs.push(Diff {
-                key,
-                label,
-                kind: ChangeKind::Removed,
-                old_value: Some(value),
-                new_value: None,
-            });
+            if category.keeps_missing() {
+                kept.push((key, label, value));
+                continue;
+            }
+            // Windows deletes updates that a newer one replaced when it
+            // cleans up its component store; that changes nothing.
+            let superseded = category == Category::WindowsUpdate
+                && matches!((kb_number(&key), newest_kb), (Some(kb), Some(newest)) if kb < newest);
+            let new_value = superseded.then(|| SUPERSEDED.to_string());
+            diffs.push(Diff { key, label, kind: ChangeKind::Removed, old_value: Some(value), new_value });
         }
         diffs.sort_by(|a, b| a.key.cmp(&b.key));
 
         tx.execute("DELETE FROM state WHERE category = ?1", [cat])?;
         {
-            let mut ins = tx.prepare(
-                "INSERT OR REPLACE INTO state (category, key, label, value) VALUES (?1, ?2, ?3, ?4)",
-            )?;
+            let mut ins =
+                tx.prepare("INSERT OR REPLACE INTO state (category, key, label, value) VALUES (?1, ?2, ?3, ?4)")?;
             for f in facts {
                 ins.execute(params![cat, f.key, f.label, f.value])?;
+            }
+            for (key, label, value) in &kept {
+                ins.execute(params![cat, key, label, value])?;
             }
         }
 
@@ -191,10 +258,7 @@ impl Store {
                 });
             }
         } else {
-            tx.execute(
-                "INSERT INTO baseline (category, taken_at) VALUES (?1, ?2)",
-                params![cat, now],
-            )?;
+            tx.execute("INSERT INTO baseline (category, taken_at) VALUES (?1, ?2)", params![cat, now])?;
         }
         tx.commit()?;
         Ok(events)
@@ -231,16 +295,9 @@ impl Store {
     }
 
     pub fn current_state(&self) -> Result<Vec<Fact>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT category, key, label, value FROM state ORDER BY category, label")?;
+        let mut stmt = self.conn.prepare("SELECT category, key, label, value FROM state ORDER BY category, label")?;
         let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -265,12 +322,7 @@ impl Store {
 
     // ---- sessions ---------------------------------------------------------------
 
-    pub fn start_session(
-        &self,
-        game_id: &str,
-        game_name: &str,
-        started_at: Timestamp,
-    ) -> Result<i64> {
+    pub fn start_session(&self, game_id: &str, game_name: &str, started_at: Timestamp) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO sessions (game_id, game_name, started_at) VALUES (?1, ?2, ?3)",
             params![game_id, game_name, started_at],
@@ -287,7 +339,8 @@ impl Store {
     ) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET ended_at = ?2, frames = ?3, avg_fps = ?4, p1_low_fps = ?5,
-                 p01_low_fps = ?6, median_ft_ms = ?7, stutters_min = ?8, capture_note = ?9
+                 p01_low_fps = ?6, median_ft_ms = ?7, stutters_min = ?8, capture_note = ?9,
+                 active_secs = ?10
              WHERE id = ?1",
             params![
                 id,
@@ -299,6 +352,7 @@ impl Store {
                 metrics.map(|m| m.median_frametime_ms),
                 metrics.map(|m| m.stutters_per_min),
                 capture_note,
+                metrics.map(|m| m.active_secs),
             ],
         )?;
         Ok(())
@@ -319,7 +373,7 @@ impl Store {
     pub fn sessions(&self, game_id: Option<&str>) -> Result<Vec<Session>> {
         let sql = "SELECT id, game_id, game_name, started_at, ended_at, frames, avg_fps,
                           p1_low_fps, p01_low_fps, median_ft_ms, stutters_min, capture_note,
-                          excluded, load_samples
+                          excluded, load_samples, active_secs, rebaseline
                    FROM sessions WHERE (?1 IS NULL OR game_id = ?1)
                    ORDER BY started_at, id";
         let mut stmt = self.conn.prepare(sql)?;
@@ -334,7 +388,7 @@ impl Store {
             .query_row(
                 "SELECT id, game_id, game_name, started_at, ended_at, frames, avg_fps,
                         p1_low_fps, p01_low_fps, median_ft_ms, stutters_min, capture_note,
-                        excluded, load_samples
+                        excluded, load_samples, active_secs, rebaseline
                  FROM sessions WHERE id = ?1",
                 [id],
                 session_from_row,
@@ -345,6 +399,60 @@ impl Store {
     /// Mark a session as (not) representative. Returns `false` if it does not exist.
     pub fn set_excluded(&self, id: i64, excluded: bool) -> Result<bool> {
         Ok(self.conn.execute("UPDATE sessions SET excluded = ?2 WHERE id = ?1", params![id, excluded])? > 0)
+    }
+
+    /// Accept a session as the new normal (or undo that). Returns `false` if it does not exist.
+    pub fn set_rebaseline(&self, id: i64, rebaseline: bool) -> Result<bool> {
+        Ok(self.conn.execute("UPDATE sessions SET rebaseline = ?2 WHERE id = ?1", params![id, rebaseline])? > 0)
+    }
+
+    /// Remember that the user undid a suspected change after a slow session.
+    pub fn add_countertest(
+        &self,
+        session_id: i64,
+        category: Category,
+        key: &str,
+        label: &str,
+        now: Timestamp,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "DELETE FROM countertests WHERE session_id = ?1 AND category = ?2 AND key = ?3",
+            params![session_id, category.as_str(), key],
+        )?;
+        self.conn.execute(
+            "INSERT INTO countertests (session_id, category, key, label, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, category.as_str(), key, label, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn remove_countertest(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.execute("DELETE FROM countertests WHERE id = ?1", [id])? > 0)
+    }
+
+    /// Counter-tests of one session, oldest first.
+    pub fn countertests(&self, session_id: i64) -> Result<Vec<CounterTest>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, category, key, label, created_at FROM countertests WHERE session_id = ?1 ORDER BY id",
+        )?;
+        let rows = stmt.query_map([session_id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, session_id, category, key, label, created_at) = row?;
+            if let Some(category) = Category::parse(&category) {
+                out.push(CounterTest { id, session_id, category, key, label, created_at });
+            }
+        }
+        Ok(out)
     }
 
     /// Store the background load measured during a session.
@@ -369,15 +477,14 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT name, avg_cpu, peak_cpu FROM session_processes WHERE session_id = ?1 ORDER BY avg_cpu DESC, name",
         )?;
-        let rows = stmt.query_map([id], |r| Ok(ProcessLoad { name: r.get(0)?, avg_cpu: r.get(1)?, peak_cpu: r.get(2)? }))?;
+        let rows =
+            stmt.query_map([id], |r| Ok(ProcessLoad { name: r.get(0)?, avg_cpu: r.get(1)?, peak_cpu: r.get(2)? }))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Distinct `(game_id, game_name)` pairs that have at least one session.
     pub fn games_with_sessions(&self) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT game_id, MAX(game_name) FROM sessions GROUP BY game_id ORDER BY 2",
-        )?;
+        let mut stmt = self.conn.prepare("SELECT game_id, MAX(game_name) FROM sessions GROUP BY game_id ORDER BY 2")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
@@ -412,6 +519,7 @@ fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
             p01_low_fps: r.get(8)?,
             median_frametime_ms: r.get(9)?,
             stutters_per_min: r.get(10)?,
+            active_secs: r.get::<_, Option<f64>>(14)?.unwrap_or(0.0),
         }),
         None => None,
     };
@@ -425,6 +533,7 @@ fn session_from_row(r: &Row<'_>) -> rusqlite::Result<Session> {
         capture_note: r.get(11)?,
         excluded: r.get(12)?,
         load_samples: r.get::<_, Option<i64>>(13)?.map(|n| n.max(0) as u32),
+        rebaseline: r.get(15)?,
     })
 }
 
@@ -478,18 +587,9 @@ mod tests {
     fn detects_added_removed_modified() {
         let mut s = Store::open_in_memory().unwrap();
         s.apply_scan(Category::GpuDriver, &[fact("a", "1"), fact("b", "1")], 100).unwrap();
-        let ev = s
-            .apply_scan(Category::GpuDriver, &[fact("a", "2"), fact("c", "1")], 200)
-            .unwrap();
+        let ev = s.apply_scan(Category::GpuDriver, &[fact("a", "2"), fact("c", "1")], 200).unwrap();
         let kinds: Vec<_> = ev.iter().map(|e| (e.key.as_str(), e.kind)).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                ("a", ChangeKind::Modified),
-                ("b", ChangeKind::Removed),
-                ("c", ChangeKind::Added)
-            ]
-        );
+        assert_eq!(kinds, vec![("a", ChangeKind::Modified), ("b", ChangeKind::Removed), ("c", ChangeKind::Added)]);
         assert_eq!(ev[0].old_value.as_deref(), Some("1"));
         assert_eq!(ev[0].new_value.as_deref(), Some("2"));
         assert_eq!(s.changes_between(100, 200).unwrap().len(), 3);
@@ -532,6 +632,7 @@ mod tests {
             p01_low_fps: 60.0,
             median_frametime_ms: 8.2,
             stutters_per_min: 1.5,
+            active_secs: 480.0,
         };
         s.finish_session(id, 2000, Some(&m), None).unwrap();
         let all = s.sessions(Some("steam:1")).unwrap();
@@ -569,6 +670,60 @@ mod tests {
     }
 
     #[test]
+    fn schema_version_and_old_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.db");
+        {
+            // A database of the first releases: unversioned, metrics without play time.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sessions (game_id, game_name, started_at, ended_at, frames, avg_fps, p1_low_fps,
+                     p01_low_fps, median_ft_ms, stutters_min) VALUES ('steam:1', 'Old', 5, 9, 9000, 23.0, 9.0, 5.0, 40.0, 500.0);
+                 INSERT INTO sessions (game_id, game_name, started_at, ended_at) VALUES ('steam:1', 'Old', 10, 19);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let all = s.sessions(None).unwrap();
+        assert!(all[0].excluded, "figures of the old method must not be compared");
+        assert!(!all[1].excluded);
+        // Re-including is the user's choice and survives the next start.
+        s.set_excluded(all[0].id, false).unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert!(!s.sessions(None).unwrap()[0].excluded);
+        let v: i64 = s.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+
+        // A database of a newer version is refused instead of damaged.
+        s.conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1).unwrap();
+        drop(s);
+        assert!(Store::open(&path).is_err());
+    }
+
+    #[test]
+    fn rebaseline_and_countertests() {
+        let s = Store::open_in_memory().unwrap();
+        let id = s.start_session("steam:1", "Game", 1000).unwrap();
+        assert!(!s.session(id).unwrap().unwrap().rebaseline);
+        assert!(s.set_rebaseline(id, true).unwrap());
+        assert!(s.session(id).unwrap().unwrap().rebaseline);
+        assert!(!s.set_rebaseline(99, true).unwrap());
+
+        let a = s.add_countertest(id, Category::GpuDriver, "gpu", "RX", 2000).unwrap();
+        // Marking the same change again replaces the earlier entry.
+        let b = s.add_countertest(id, Category::GpuDriver, "gpu", "RX", 2500).unwrap();
+        s.add_countertest(id, Category::Autostart, "HKCU:Tool", "Tool", 2600).unwrap();
+        let list = s.countertests(id).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].created_at, 2500);
+        assert!(!s.remove_countertest(a).unwrap());
+        assert!(s.remove_countertest(b).unwrap());
+        assert_eq!(s.countertests(id).unwrap().len(), 1);
+    }
+
+    #[test]
     fn german_value_words_become_codes() {
         let mut s = Store::open_in_memory().unwrap();
         let facts = [
@@ -577,7 +732,12 @@ mod tests {
             Fact::new(Category::SystemSetting, "vbs", "VBS", "Standard"),
         ];
         s.apply_scan(Category::SystemSetting, &facts, 1).unwrap();
-        s.apply_scan(Category::GameBuild, &[Fact::new(Category::GameBuild, "riot:x", "X", "Dateistand 2026-01-02 03:04")], 1).unwrap();
+        s.apply_scan(
+            Category::GameBuild,
+            &[Fact::new(Category::GameBuild, "riot:x", "X", "Dateistand 2026-01-02 03:04")],
+            1,
+        )
+        .unwrap();
         migrate_value_codes(&s.conn).unwrap();
         migrate_value_codes(&s.conn).unwrap(); // idempotent
         let mut values: Vec<_> = s.current_state().unwrap().into_iter().map(|f| f.value).collect();
@@ -615,6 +775,109 @@ mod tests {
         // Opening twice must not try to add the columns again.
         drop(s);
         assert!(Store::open(&path).is_ok());
+    }
+
+    #[test]
+    fn concurrent_writers_wait_instead_of_failing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        drop(Store::open(&path).unwrap());
+
+        // Another connection (the background service) holds the write lock.
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; INSERT INTO baseline (category, taken_at) VALUES ('x', 1);").unwrap();
+        // An up-to-date database opens without a write lock ...
+        let started = std::time::Instant::now();
+        let s = Store::open(&path).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "opening must not wait for writers");
+        // ... and a write waits for the other one to finish.
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        let id = s.start_session("steam:1", "Game", 1).unwrap();
+        releaser.join().unwrap();
+        assert!(s.session(id).unwrap().is_some());
+
+        // A scan reads before it writes; it must wait as well, even when the
+        // other connection commits after the scan started.
+        let mut s = s;
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; INSERT INTO baseline (category, taken_at) VALUES ('y', 1);").unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            other.execute_batch("COMMIT").unwrap();
+        });
+        s.apply_scan(Category::GpuDriver, &[fact("gpu", "1")], 2).unwrap();
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn version_two_databases_get_the_value_codes_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA).unwrap();
+            conn.execute_batch(
+                "INSERT INTO state (category, key, label, value) VALUES ('system_setting', 'gm', 'Spielmodus', 'an');
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.current_state().unwrap()[0].value, "on");
+        let v: i64 = s.conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn replaced_windows_updates_are_marked() {
+        let mut s = Store::open_in_memory().unwrap();
+        let kbs = |list: &[&str]| -> Vec<Fact> {
+            list.iter().map(|kb| Fact::new(Category::WindowsUpdate, *kb, *kb, "installed")).collect()
+        };
+        s.apply_scan(Category::WindowsUpdate, &kbs(&["KB5060000", "KB5066835", "KB5070000"]), 1).unwrap();
+        // Component cleanup removes an old update: replaced, not a suspect.
+        let ev = s.apply_scan(Category::WindowsUpdate, &kbs(&["KB5066835", "KB5070000"]), 2).unwrap();
+        assert_eq!(ev[0].kind, ChangeKind::Removed);
+        assert_eq!(ev[0].new_value.as_deref(), Some(SUPERSEDED));
+        // The newest update uninstalled: a real removal.
+        let ev = s.apply_scan(Category::WindowsUpdate, &kbs(&["KB5066835"]), 3).unwrap();
+        assert_eq!(ev[0].new_value, None);
+    }
+
+    #[test]
+    fn switched_off_monitors_are_not_removed() {
+        let mut s = Store::open_in_memory().unwrap();
+        let both = [
+            Fact::new(Category::Display, "monitor:a#1", "A (DISPLAY1)", "2560x1440 @ 480 Hz"),
+            Fact::new(Category::Display, "monitor:b#2", "B (DISPLAY2)", "1920x1080 @ 60 Hz"),
+        ];
+        s.apply_scan(Category::Display, &both, 1).unwrap();
+        assert!(s.apply_scan(Category::Display, &both[..1], 2).unwrap().is_empty());
+        assert_eq!(s.current_state().unwrap().len(), 2, "the switched-off monitor is remembered");
+        // Back on with another mode: reported as a change.
+        let back = [both[0].clone(), Fact::new(Category::Display, "monitor:b#2", "B (DISPLAY2)", "1920x1080 @ 50 Hz")];
+        let ev = s.apply_scan(Category::Display, &back, 3).unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, ChangeKind::Modified);
+    }
+
+    #[test]
+    fn display_keys_of_version_three_are_dropped_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        {
+            let mut s = Store::open(&path).unwrap();
+            s.apply_scan(Category::Display, &[Fact::new(Category::Display, r"\.\DISPLAY1", "DISPLAY1", "x")], 1)
+                .unwrap();
+            s.conn.pragma_update(None, "user_version", 3).unwrap();
+        }
+        let mut s = Store::open(&path).unwrap();
+        assert!(s.current_state().unwrap().is_empty());
+        let new = [Fact::new(Category::Display, "monitor:a#1", "A (DISPLAY1)", "x")];
+        assert!(s.apply_scan(Category::Display, &new, 2).unwrap().is_empty(), "new keys form a new baseline");
     }
 
     #[test]

@@ -68,7 +68,11 @@ pub fn system_lang() -> Lang {
 }
 
 pub fn lang_from_locale(locale: &str) -> Lang {
-    if locale.to_ascii_lowercase().starts_with("de") { Lang::De } else { Lang::En }
+    if locale.to_ascii_lowercase().starts_with("de") {
+        Lang::De
+    } else {
+        Lang::En
+    }
 }
 
 static GLOBAL: AtomicU8 = AtomicU8::new(0);
@@ -82,9 +86,7 @@ pub fn set_lang(lang: Lang) {
 }
 
 pub fn lang() -> Lang {
-    OVERRIDE.with(|o| o.get()).unwrap_or_else(|| {
-        if GLOBAL.load(Ordering::Relaxed) == 1 { Lang::De } else { Lang::En }
-    })
+    OVERRIDE.with(|o| o.get()).unwrap_or_else(|| if GLOBAL.load(Ordering::Relaxed) == 1 { Lang::De } else { Lang::En })
 }
 
 /// Run `f` with `lang` for the current thread only.
@@ -137,8 +139,10 @@ fn parse_code(code: &str) -> (&str, Vec<(&str, &str)>) {
     let mut params = Vec::new();
     let mut rest = kind_and_rest.next().unwrap_or_default();
     while !rest.is_empty() {
-        if let Some(msg) = rest.strip_prefix("msg=") {
-            params.push(("msg", msg));
+        // Free text runs to the end of the code and may contain anything.
+        if let Some((k, v)) = ["msg", "crit"].iter().find_map(|k| rest.strip_prefix(&format!("{k}=")).map(|v| (*k, v)))
+        {
+            params.push((k, v));
             break;
         }
         let (part, next) = rest.split_once(';').unwrap_or((rest, ""));
@@ -165,6 +169,54 @@ pub fn vault_changed_code(changed: usize, total: usize, reset: bool, game_update
         u8::from(reset),
         u8::from(game_updated),
         u8::from(binary)
+    )
+}
+
+/// Extra parameters for a vault change: the game set below the monitor's
+/// refresh rate (`game Hz`, `monitor Hz`) and the critical settings that
+/// changed, as `name: old → new`. Appended to `vault_changed_code`.
+pub fn vault_extra_code(low_hz: Option<(f64, u32)>, critical: &[String]) -> String {
+    let mut out = String::new();
+    if let Some((game, monitor)) = low_hz {
+        out.push_str(&format!(";hz={}/{monitor}", fmt_hz(game)));
+    }
+    if !critical.is_empty() {
+        out.push_str(";crit=");
+        out.push_str(&critical.join(", "));
+    }
+    out
+}
+
+fn fmt_hz(hz: f64) -> String {
+    if (hz - hz.round()).abs() < 0.05 {
+        format!("{}", hz.round())
+    } else {
+        format!("{hz:.2}")
+    }
+}
+
+/// What a vault journal value says beyond the counts: game refresh rate
+/// below the monitor's (`"60"`, `"480"`) and the critical settings changed.
+pub struct VaultAlert<'a> {
+    pub low_hz: Option<(&'a str, &'a str)>,
+    pub critical: Option<&'a str>,
+}
+
+pub fn vault_alert(value: &str) -> Option<VaultAlert<'_>> {
+    let code = value.strip_prefix("vault:")?;
+    let (kind, p) = parse_code(code);
+    if kind != "changed" {
+        return None;
+    }
+    let low_hz = param(&p, "hz").split_once('/');
+    let critical = Some(param(&p, "crit")).filter(|c| !c.is_empty());
+    (low_hz.is_some() || critical.is_some()).then_some(VaultAlert { low_hz, critical })
+}
+
+fn low_hz_text(game: &str, monitor: &str) -> String {
+    tr!(
+        "Spiel auf {game} Hz eingestellt, Monitor läuft mit {monitor} Hz",
+        "game set to {game} Hz, the monitor runs at {monitor} Hz"
     )
 }
 
@@ -200,7 +252,9 @@ pub fn changed_text(changed: i64, total: i64, reset: bool, game_updated: bool, b
         tr!("{changed} von {total} Einträgen geändert", "{changed} of {total} settings changed")
     };
     match (reset, game_updated) {
-        (true, true) => format!("{base} – {}", t("möglicher Reset nach Spiel-Update", "possible reset after a game update")),
+        (true, true) => {
+            format!("{base} – {}", t("möglicher Reset nach Spiel-Update", "possible reset after a game update"))
+        }
         (true, false) => format!("{base} – {}", t("möglicher Reset", "possible reset")),
         (false, true) => format!("{base} ({})", t("nach Spiel-Update", "after a game update")),
         (false, false) => base,
@@ -210,13 +264,23 @@ pub fn changed_text(changed: i64, total: i64, reset: bool, game_updated: bool, b
 fn render_vault(code: &str) -> String {
     let (kind, p) = parse_code(code);
     match kind {
-        "changed" => changed_text(
-            num(&p, "n"),
-            num(&p, "total"),
-            param(&p, "reset") == "1",
-            param(&p, "update") == "1",
-            param(&p, "binary") == "1",
-        ),
+        "changed" => {
+            let mut text = changed_text(
+                num(&p, "n"),
+                num(&p, "total"),
+                param(&p, "reset") == "1",
+                param(&p, "update") == "1",
+                param(&p, "binary") == "1",
+            );
+            if let Some((game, monitor)) = param(&p, "hz").split_once('/') {
+                text.push_str(&format!(" – {}", low_hz_text(game, monitor)));
+            }
+            let crit = param(&p, "crit");
+            if !crit.is_empty() {
+                text.push_str(&format!("; {}: {crit}", t("darunter", "including")));
+            }
+            text
+        }
         "restored" => {
             let when = fmt_time(num(&p, "at"));
             tr!("Stand vom {when} wiederhergestellt", "Version from {when} restored")
@@ -243,6 +307,9 @@ pub fn note_presentmon_exited() -> String {
 pub fn note_too_few_frames(have: usize, need: usize) -> String {
     format!("note:too_few;n={have};min={need}")
 }
+pub fn note_too_short(active_secs: f64, min_secs: u64) -> String {
+    format!("note:too_short;secs={};min={min_secs}", active_secs.round() as i64)
+}
 pub fn note_unreadable(msg: &str) -> String {
     format!("note:unreadable;msg={msg}")
 }
@@ -268,7 +335,17 @@ pub fn capture_note(raw: &str) -> String {
         .into(),
         "too_few" => {
             let (n, min) = (num(&p, "n"), num(&p, "min"));
-            tr!("Zu wenige Frames für eine Auswertung ({n} von mindestens {min})", "Too few frames to evaluate ({n} of at least {min})")
+            tr!(
+                "Zu wenige Frames für eine Auswertung ({n} von mindestens {min})",
+                "Too few frames to evaluate ({n} of at least {min})"
+            )
+        }
+        "too_short" => {
+            let (have, min) = (num(&p, "secs") / 60, num(&p, "min") / 60);
+            tr!(
+                "Zu wenig Spielzeit im Vordergrund für eine Auswertung ({have} von mindestens {min} Minuten)",
+                "Too little play time in the foreground to evaluate ({have} of at least {min} minutes)"
+            )
         }
         "unreadable" => {
             let msg = param(&p, "msg");
@@ -293,10 +370,18 @@ pub fn fact_label(category: Category, key: &str, stored: &str) -> String {
         (Category::Bios, "bios") => Some(("BIOS/UEFI-Firmware", "BIOS/UEFI firmware")),
         (Category::PowerPlan, "active") => Some(("Aktiver Energieplan", "Active power plan")),
         (Category::SystemSetting, "game_mode") => Some(("Spielmodus", "Game Mode")),
-        (Category::SystemSetting, "game_dvr") => Some(("Hintergrundaufzeichnung (Game DVR)", "Background recording (Game DVR)")),
-        (Category::SystemSetting, "hags") => Some(("Hardwarebeschleunigte GPU-Planung", "Hardware-accelerated GPU scheduling")),
-        (Category::SystemSetting, "memory_integrity") => Some(("Speicher-Integrität (Kernisolierung)", "Memory integrity (core isolation)")),
-        (Category::SystemSetting, "vbs") => Some(("Virtualisierungsbasierte Sicherheit (VBS)", "Virtualization-based security (VBS)")),
+        (Category::SystemSetting, "game_dvr") => {
+            Some(("Hintergrundaufzeichnung (Game DVR)", "Background recording (Game DVR)"))
+        }
+        (Category::SystemSetting, "hags") => {
+            Some(("Hardwarebeschleunigte GPU-Planung", "Hardware-accelerated GPU scheduling"))
+        }
+        (Category::SystemSetting, "memory_integrity") => {
+            Some(("Speicher-Integrität (Kernisolierung)", "Memory integrity (core isolation)"))
+        }
+        (Category::SystemSetting, "vbs") => {
+            Some(("Virtualisierungsbasierte Sicherheit (VBS)", "Virtualization-based security (VBS)"))
+        }
         _ => None,
     };
     match fixed {
@@ -318,7 +403,12 @@ pub fn fact_value(category: Category, value: &str) -> String {
                 None => v.to_string(),
             },
         },
-        Category::WindowsUpdate if value == "installed" || value == "installiert" => t("installiert", "installed").into(),
+        Category::WindowsUpdate if value == "installed" || value == "installiert" => {
+            t("installiert", "installed").into()
+        }
+        Category::WindowsUpdate if value == crate::store::SUPERSEDED => {
+            t("durch neueres Update ersetzt", "replaced by a newer update").into()
+        }
         Category::GameBuild => match value.strip_prefix("files ").or_else(|| value.strip_prefix("Dateistand ")) {
             Some(date) => tr!("Dateistand {date}", "files from {date}"),
             None => value.to_string(),
@@ -406,21 +496,43 @@ mod tests {
             Some("9 of 20 settings changed – possible reset after a game update")
         );
         let imported = ChangeEvent { new_value: Some(vault_imported_code(3)), ..c.clone() };
-        assert_eq!(with_lang(Lang::En, || display_change(&imported)).new_value.as_deref(), Some("3 personal setting(s) applied from profile"));
+        assert_eq!(
+            with_lang(Lang::En, || display_change(&imported)).new_value.as_deref(),
+            Some("3 personal setting(s) applied from profile")
+        );
         let legacy = ChangeEvent { new_value: Some("alter deutscher Text".into()), ..c };
         assert_eq!(with_lang(Lang::En, || display_change(&legacy)).new_value.as_deref(), Some("alter deutscher Text"));
     }
 
     #[test]
     fn notes_and_facts() {
-        assert_eq!(with_lang(Lang::En, || capture_note(&note_too_few_frames(12, 3000))), "Too few frames to evaluate (12 of at least 3000)");
+        assert_eq!(
+            with_lang(Lang::En, || capture_note(&note_too_few_frames(12, 3000))),
+            "Too few frames to evaluate (12 of at least 3000)"
+        );
         assert_eq!(with_lang(Lang::De, || capture_note(&note_unreadable("a; b"))), "Aufzeichnung nicht lesbar: a; b");
-        assert_eq!(with_lang(Lang::En, || capture_note("Kein PresentMon konfiguriert")), "Kein PresentMon konfiguriert");
+        assert_eq!(
+            with_lang(Lang::En, || capture_note(&note_too_short(130.0, 300))),
+            "Too little play time in the foreground to evaluate (2 of at least 5 minutes)"
+        );
+        assert_eq!(
+            with_lang(Lang::En, || capture_note("Kein PresentMon konfiguriert")),
+            "Kein PresentMon konfiguriert"
+        );
         assert_eq!(with_lang(Lang::En, || fact_value(Category::SystemSetting, "an")), "on");
         assert_eq!(with_lang(Lang::En, || fact_value(Category::SystemSetting, "unknown:3")), "unknown (3)");
         assert_eq!(with_lang(Lang::De, || fact_value(Category::SystemSetting, "default")), "Standard");
-        assert_eq!(with_lang(Lang::En, || fact_value(Category::GameBuild, "files 2026-06-28 00:08")), "files from 2026-06-28 00:08");
-        assert_eq!(with_lang(Lang::En, || fact_label(Category::SystemSetting, "hags", "Hardwarebeschleunigte GPU-Planung")), "Hardware-accelerated GPU scheduling");
-        assert_eq!(with_lang(Lang::En, || fact_label(Category::GpuDriver, "RX", "AMD Radeon RX 7900 XTX")), "AMD Radeon RX 7900 XTX");
+        assert_eq!(
+            with_lang(Lang::En, || fact_value(Category::GameBuild, "files 2026-06-28 00:08")),
+            "files from 2026-06-28 00:08"
+        );
+        assert_eq!(
+            with_lang(Lang::En, || fact_label(Category::SystemSetting, "hags", "Hardwarebeschleunigte GPU-Planung")),
+            "Hardware-accelerated GPU scheduling"
+        );
+        assert_eq!(
+            with_lang(Lang::En, || fact_label(Category::GpuDriver, "RX", "AMD Radeon RX 7900 XTX")),
+            "AMD Radeon RX 7900 XTX"
+        );
     }
 }

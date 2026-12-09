@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use crate::collectors::{self, Collector};
 use crate::config::{Config, Paths};
 use crate::error::Result;
+use crate::launchers;
 use crate::model::{ChangeEvent, Game, Timestamp};
 use crate::monitor::{Monitor, MonitorEvent};
-use crate::launchers;
 use crate::store::Store;
 use crate::vault::{self, KnownDirs, Vault};
 
@@ -49,6 +49,9 @@ impl Service {
         }
         let games = launchers::installed_games()?;
         let monitor = Monitor::new(config, paths.capture_dir.clone(), games.clone())?;
+        // A previous run that was killed may have left PresentMon, its ETW
+        // session and raw capture files behind.
+        monitor.cleanup_stale_captures();
         let vault = if config.vault_enabled {
             match Vault::open(&paths.vault_dir) {
                 Ok(v) => Some(v),
@@ -92,7 +95,15 @@ impl Service {
 
     fn vault_check(&mut self, only: Option<&str>) -> Vec<ChangeEvent> {
         let Some(vault) = self.vault.as_mut() else { return Vec::new() };
-        match vault::check_and_journal(vault, &self.store, &self.games, &self.dirs, &self.custom_paths, only, crate::now()) {
+        match vault::check_and_journal(
+            vault,
+            &self.store,
+            &self.games,
+            &self.dirs,
+            &self.custom_paths,
+            only,
+            crate::now(),
+        ) {
             Ok(changes) => changes,
             Err(e) => {
                 tracing::error!(error = %e, "config check failed");

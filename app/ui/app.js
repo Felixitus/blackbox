@@ -39,6 +39,19 @@ const backend = tauri
       sessionReport: (sessionId) => tauri.core.invoke("session_report", { sessionId }),
       setNotifications: (enabled) => tauri.core.invoke("set_notifications", { enabled }),
       setLanguage: (language) => tauri.core.invoke("set_language", { language }),
+      setSessionRebaseline: (sessionId, rebaseline) => tauri.core.invoke("set_session_rebaseline", { sessionId, rebaseline }),
+      addCountertest: (sessionId, c) => tauri.core.invoke("add_countertest", { sessionId, category: c.category, key: c.key, label: c.label }),
+      removeCountertest: (id) => tauri.core.invoke("remove_countertest", { id }),
+      installedGames: () => tauri.core.invoke("installed_games"),
+      setGameIgnored: (gameId, ignored) => tauri.core.invoke("set_game_ignored", { gameId, ignored }),
+      vaultAddPath: (gameId, path) => tauri.core.invoke("vault_add_path", { gameId, path }),
+      vaultRemovePath: (gameId, path) => tauri.core.invoke("vault_remove_path", { gameId, path }),
+      resetConfig: () => tauri.core.invoke("reset_config"),
+      pickPath: (directory) => tauri.dialog.open({
+        title: directory ? tr("Ordner mit Einstellungsdateien wählen", "Choose a folder with settings files")
+          : tr("Einstellungsdatei wählen", "Choose a settings file"),
+        multiple: false, directory,
+      }),
       onUpdate: (fn) => tauri.event.listen("blackbox-updated", fn),
     }
   : {
@@ -64,6 +77,27 @@ const backend = tauri
       vaultExport: async () => { throw new Error(tr("In der Vorschau nicht verfügbar.", "Not available in the preview.")); },
       vaultPickProfile: async () => "C:\\Users\\demo\\Blackbox-profile.json",
       vaultImport: async (path, apply) => window.BLACKBOX_DEMO_IMPORT(apply),
+      setSessionRebaseline: async (id, value) => {
+        for (const g of window.BLACKBOX_DEMO.games) for (const r of g.sessions) if (r.session.id === id) r.session.rebaseline = value;
+      },
+      addCountertest: async (id, c) => {
+        for (const g of window.BLACKBOX_DEMO.games) for (const r of g.sessions) if (r.session.id === id) {
+          r.countertests.push({ test: { id: Date.now(), session_id: id, category: c.category, key: c.key, label: c.label, created_at: 0 }, status: "pending", decided_by: null, sessions: 0 });
+        }
+      },
+      removeCountertest: async (id) => {
+        for (const g of window.BLACKBOX_DEMO.games) for (const r of g.sessions) r.countertests = r.countertests.filter((c) => c.test.id !== id);
+      },
+      installedGames: async () => window.BLACKBOX_DEMO_GAMES,
+      setGameIgnored: async (id, ignored) => { for (const g of window.BLACKBOX_DEMO_GAMES) if (g.id === id) g.ignored = ignored; },
+      vaultAddPath: async (id, path) => { (window.BLACKBOX_DEMO.vault_custom_paths[id] ||= []).push(path); },
+      vaultRemovePath: async (id, path) => {
+        const d = window.BLACKBOX_DEMO.vault_custom_paths;
+        d[id] = (d[id] || []).filter((p) => p !== path);
+        if (!d[id].length) delete d[id];
+      },
+      pickPath: async () => "C:\\Users\\demo\\Documents\\My Games\\Example\\settings.ini",
+      resetConfig: async () => { window.BLACKBOX_DEMO.config_error = null; },
       onUpdate: () => {},
     };
 
@@ -125,8 +159,8 @@ function verdictBadge(v) {
   switch (v.status) {
     case "regression":
       return h("span", { class: "verdict bad" },
-        tr(`Einbruch (Ø ${fmtPct(v.avg_change)}, 1%-Low ${fmtPct(v.low_change)})`,
-          `Drop (avg. ${fmtPct(v.avg_change)}, 1% low ${fmtPct(v.low_change)})`));
+        tr(`Einbruch (Ø ${fmtPct(v.avg_change)}, 1%-Low ${fmtPct(v.low_change)}${v.stutter_rise ? ", mehr Ruckler" : ""})`,
+          `Drop (avg. ${fmtPct(v.avg_change)}, 1% low ${fmtPct(v.low_change)}${v.stutter_rise ? ", more stutters" : ""})`));
     case "improvement":
       return h("span", { class: "verdict good" }, tr(`besser (Ø ${fmtPct(v.avg_change)})`, `better (avg. ${fmtPct(v.avg_change)})`));
     case "normal":
@@ -266,7 +300,9 @@ function regressionCard(game, r) {
       tr(`Ø ${fmtFps(m.avg_fps)} statt ${fmtFps(v.baseline.avg_fps)} FPS (${fmtPct(v.avg_change)}) · `,
         `Avg. ${fmtFps(m.avg_fps)} instead of ${fmtFps(v.baseline.avg_fps)} FPS (${fmtPct(v.avg_change)}) · `),
       tr(`1%-Low ${fmtFps(m.p1_low_fps)} statt ${fmtFps(v.baseline.p1_low_fps)} (${fmtPct(v.low_change)})`,
-        `1% low ${fmtFps(m.p1_low_fps)} instead of ${fmtFps(v.baseline.p1_low_fps)} (${fmtPct(v.low_change)})`)));
+        `1% low ${fmtFps(m.p1_low_fps)} instead of ${fmtFps(v.baseline.p1_low_fps)} (${fmtPct(v.low_change)})`),
+      v.stutter_rise ? tr(` · Ruckler/min ${m.stutters_per_min.toFixed(1)} statt ${v.baseline.stutters_per_min.toFixed(1)}`,
+        ` · stutters/min ${m.stutters_per_min.toFixed(1)} instead of ${v.baseline.stutters_per_min.toFixed(1)}`) : null));
   const msg = h("span", { class: "msg" });
   const copy = h("button", { class: "btn small" }, tr("Bericht kopieren", "Copy report"));
   copy.addEventListener("click", async () => {
@@ -277,7 +313,15 @@ function regressionCard(game, r) {
         "Copied to the clipboard – without user names or paths, ready for forums or support.");
     } catch (e) { msg.className = "msg bad"; msg.textContent = String(e); }
   });
-  const actions = h("div", { class: "card-actions" }, copy, excludeButton(r, tr("Nicht repräsentativ", "Not representative")), msg);
+  const accept = h("button", { class: "btn small" }, tr("Als neuen Normalzustand übernehmen", "Accept as the new normal"));
+  accept.title = tr("Wenn das Spiel dauerhaft so läuft (z. B. nach einem Patch): Die Vergleichsbasis wird ab dieser Session neu aufgebaut.",
+    "If the game runs like this for good (e.g. after a patch): the baseline is rebuilt from this session on.");
+  accept.addEventListener("click", async () => {
+    accept.disabled = true;
+    try { await backend.setSessionRebaseline(r.session.id, true); await refresh(); }
+    catch (e) { accept.disabled = false; msg.className = "msg bad"; msg.textContent = String(e); }
+  });
+  const actions = h("div", { class: "card-actions" }, copy, accept, excludeButton(r, tr("Nicht repräsentativ", "Not representative")), msg);
   const since = r.last_good_at ? fmtDateTime(r.last_good_at) : "–";
   if (!r.suspects.length) {
     card.append(h("p", { class: "note" },
@@ -294,11 +338,51 @@ function regressionCard(game, r) {
     h("ol", { class: "suspects" }, r.suspects.map((s) => h("li", {},
       h("div", { class: "what" }, h("span", { class: "tag" }, catLabel(s.change.category)),
         s.change.label, " ", changeDetail(s.change)),
-      h("div", { class: "hint" }, s.hint)))),
+      h("div", { class: "hint" }, s.hint),
+      countertestRow(r, s)))),
     h("p", { class: "note" }, tr("Die Liste zeigt zeitliche Zusammenhänge, keinen Beweis. Sicherheit bringt nur der Gegentest.",
       "The list shows correlations in time, not proof. Only undoing a change and testing again brings certainty.")),
     actions);
   return card;
+}
+
+/// Counter-test: the user undid a suspected change; the next measured
+/// session decides whether it was the cause.
+function countertestRow(r, s) {
+  const test = (r.countertests || []).find((c) => c.test.category === s.change.category && c.test.key === s.change.key);
+  const row = h("div", { class: "countertest" });
+  if (s.change.category === "background_load" && !test) {
+    // Nothing to undo permanently; closing the program before playing is the test.
+  }
+  if (!test) {
+    const btn = h("button", { class: "btn small" }, tr("Rückgängig gemacht – testen", "I undid this – test it"));
+    btn.title = tr("Markiere die Änderung, nachdem du sie rückgängig gemacht hast. Die nächste Session zeigt, ob sie die Ursache war.",
+      "Mark the change after you have undone it. The next session shows whether it was the cause.");
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try { await backend.addCountertest(r.session.id, s.change); await refresh(); }
+      catch (e) { btn.disabled = false; toast(String(e)); }
+    });
+    row.append(btn);
+    return row;
+  }
+  const text = {
+    pending: [tr("Gegentest läuft – wartet auf die nächste Session mit Messung.", "Counter-test running – waiting for the next measured session."), "tag"],
+    confirmed: [tr("Bestätigt: Danach lief das Spiel wieder normal. Das war die Ursache.", "Confirmed: the game ran normally afterwards. This was the cause."), "tag tag-good"],
+    refuted: [tr("Nicht die Ursache: Danach war das Spiel weiter langsam.", "Not the cause: the game stayed slow afterwards."), "tag tag-bad"],
+    mixed: [tr("Uneindeutig: Eine Session danach war normal, eine langsam.", "Unclear: one session afterwards was normal, one slow."), "tag"],
+  }[test.status] || [test.status, "tag"];
+  if (test.sessions === 1 && test.status !== "pending") {
+    text[0] += tr(" (vorläufig – die nächste Session bestätigt es)", " (provisional – the next session confirms it)");
+  }
+  const undo = h("button", { class: "btn small" }, tr("Zurücknehmen", "Withdraw"));
+  undo.addEventListener("click", async () => {
+    undo.disabled = true;
+    try { await backend.removeCountertest(test.test.id); await refresh(); }
+    catch (e) { undo.disabled = false; toast(String(e)); }
+  });
+  row.append(h("span", { class: text[1] }, text[0]), undo);
+  return row;
 }
 
 function excludeButton(r, label) {
@@ -313,9 +397,20 @@ function excludeButton(r, label) {
     try {
       await backend.setSessionExcluded(r.session.id, !excluded);
       await refresh();
-    } catch (e) { btn.disabled = false; window.alert(String(e)); }
+    } catch (e) { btn.disabled = false; toast(String(e)); }
   });
   return btn;
+}
+
+function newNormalTag(r) {
+  const tag = h("button", { class: "btn small tag-good", title: tr("Klicken, um die Übernahme zurückzunehmen.", "Click to take the acceptance back.") },
+    tr("neuer Normalzustand ✕", "new normal ✕"));
+  tag.addEventListener("click", async () => {
+    tag.disabled = true;
+    try { await backend.setSessionRebaseline(r.session.id, false); await refresh(); }
+    catch (e) { tag.disabled = false; toast(String(e)); }
+  });
+  return tag;
 }
 
 function loadText(r) {
@@ -361,7 +456,7 @@ function gameView(game) {
     h("thead", {}, h("tr", {},
       h("th", {}, tr("Beginn", "Start")), h("th", {}, tr("Dauer", "Duration")), h("th", { class: "num" }, avgLabel()),
       h("th", { class: "num" }, lowLabel()), h("th", { class: "num" }, tr("Ruckler/min", "Stutters/min")), h("th", {}, tr("Bewertung", "Rating")),
-      h("th", {}, tr("Hintergrundlast", "Background load")), h("th", {}, ""))),
+      h("th", {}, tr("Hintergrundlast", "Background load")), h("th", { class: "num" }, tr("Gewertet", "Counted")), h("th", {}, ""))),
     h("tbody", {}, [...game.sessions].reverse().map((r) => {
       const m = r.session.metrics;
       return h("tr", { class: r.verdict.status === "regression" ? "bad" : r.session.excluded ? "excluded" : "" },
@@ -373,7 +468,9 @@ function gameView(game) {
         h("td", {}, m || r.session.excluded ? verdictBadge(r.verdict)
           : h("span", { class: "verdict muted" }, r.session.capture_note || tr("keine Frame-Daten", "no frame data"))),
         h("td", { class: "load" }, loadText(r)),
-        h("td", { class: "num" }, m ? excludeButton(r) : null));
+        h("td", { class: "num", title: tr("Spielzeit im Vordergrund mit typischer Bildrate, auf der die Werte beruhen.", "Play time in the foreground at the typical frame rate that the figures are based on.") },
+          m && m.active_secs ? `${Math.round(m.active_secs / 60)} min` : "–"),
+        h("td", { class: "num" }, r.session.rebaseline ? newNormalTag(r) : null, m ? excludeButton(r) : null));
     })))));
   return out;
 }
@@ -402,6 +499,7 @@ function snapshotSummary(s) {
   let text = sum.binary ? tr("Datei geändert", "File changed")
     : tr(`${sum.changed} von ${sum.total} Einträgen geändert`, `${sum.changed} of ${sum.total} settings changed`);
   if (sum.build_changed) text += tr(" · nach Spiel-Update", " · after a game update");
+  if (sum.critical > 0) text += tr(" · inkl. Anzeige/FPS-Limit", " · incl. display/FPS limit");
   return text;
 }
 
@@ -418,10 +516,12 @@ function vaultOverview() {
     out.push(h("div", { class: "card" }, h("p", { class: "note" },
       tr("Noch keine Einstellungsdateien gefunden. Erkannt werden Unreal-Engine-Spiele, Source-2-Spiele (CS2, Dota 2, Deadlock) und einige bekannte Titel. ",
         "No settings files found yet. Unreal Engine games, Source 2 games (CS2, Dota 2, Deadlock) and some well-known titles are detected. "),
-      tr("Weitere Dateien lassen sich in config.json unter vault_custom_paths eintragen.", "More files can be added in config.json under vault_custom_paths."))));
+      tr("Weitere Dateien kannst du unten selbst hinzufügen.", "You can add more files yourself below."))),
+      customPathsCard());
     return out;
   }
   out.push(transferCard());
+  out.push(customPathsCard());
   out.push(h("div", { class: "vault-grid" }, data.vault.map((g) => {
     const versions = g.files.reduce((n, f) => n + f.snapshots.length, 0);
     return h("button", { class: `card vault-card${g.reset_suspected ? " alert" : ""}`, onclick: () => show({ kind: "vault", id: g.game_id }) },
@@ -565,6 +665,43 @@ function transferCard() {
     h("div", { class: "field" }, exportBtn, importBtn), msg, preview);
 }
 
+/// Lets the user track settings files Blackbox does not find by itself.
+function customPathsCard() {
+  const msg = h("div", { class: "msg" });
+  const select = h("select", {}, h("option", { value: "" }, tr("Spiel wählen …", "Choose a game …")));
+  backend.installedGames().then((games) => {
+    for (const g of games) select.append(h("option", { value: g.id }, `${g.name} (${g.launcher})`));
+  }).catch((e) => { msg.className = "msg bad"; msg.textContent = String(e); });
+  const add = (directory) => async () => {
+    msg.className = "msg"; msg.textContent = "";
+    if (!select.value) { msg.className = "msg bad"; msg.textContent = tr("Bitte zuerst ein Spiel wählen.", "Please choose a game first."); return; }
+    try {
+      const path = await backend.pickPath(directory);
+      if (!path) return;
+      await backend.vaultAddPath(select.value, path);
+      await refresh();
+    } catch (e) { msg.className = "msg bad"; msg.textContent = String(e); }
+  };
+  const fileBtn = h("button", { class: "btn small", onclick: add(false) }, tr("Datei hinzufügen", "Add file"));
+  const dirBtn = h("button", { class: "btn small", onclick: add(true) }, tr("Ordner hinzufügen", "Add folder"));
+  const entries = Object.entries(data.vault_custom_paths || {}).flatMap(([gameId, paths]) => paths.map((p) => [gameId, p]));
+  const list = entries.length ? h("table", {}, h("tbody", {}, entries.map(([gameId, path]) => {
+    const remove = h("button", { class: "btn small" }, tr("Entfernen", "Remove"));
+    remove.addEventListener("click", async () => {
+      remove.disabled = true;
+      try { await backend.vaultRemovePath(gameId, path); await refresh(); }
+      catch (e) { remove.disabled = false; msg.className = "msg bad"; msg.textContent = String(e); }
+    });
+    const name = ((data.vault || []).find((v) => v.game_id === gameId) || {}).game_name || gameId;
+    return h("tr", {}, h("td", {}, name), h("td", { class: "mono" }, path), h("td", { class: "num" }, remove));
+  }))) : null;
+  return h("div", { class: "card transfer" },
+    h("h3", {}, tr("Eigene Einstellungsdateien", "Your own settings files")),
+    h("p", { class: "note" }, tr("Für Spiele, deren Einstellungen Blackbox nicht selbst findet: Datei oder Ordner auswählen, dann wird sie wie alle anderen gesichert. Bereits gesicherte Stände bleiben beim Entfernen erhalten.",
+      "For games whose settings Blackbox does not find by itself: choose the file or folder and it is backed up like all others. Versions already backed up are kept when you remove an entry.")),
+    h("div", { class: "field" }, select, fileBtn, dirBtn), msg, list);
+}
+
 function vaultGameView(g) {
   const out = [h("h1", {}, g.game_name),
     h("p", { class: "sub" }, tr("Jeder Stand ist eine vollständige Kopie der Datei. Wiederherstellen sichert den aktuellen Stand vorher, damit nichts verloren geht.",
@@ -705,7 +842,7 @@ function notificationsBlock() {
   box.addEventListener("change", async () => {
     box.disabled = true;
     try { await backend.setNotifications(box.checked); await refresh(false); }
-    catch (e) { box.checked = !box.checked; window.alert(String(e)); }
+    catch (e) { box.checked = !box.checked; toast(String(e)); }
     box.disabled = false;
   });
   return h("div", { class: "card" },
@@ -713,6 +850,35 @@ function notificationsBlock() {
       tr(" Windows-Benachrichtigung bei Leistungseinbruch oder möglichem Reset der Spieleinstellungen",
         " Windows notification on a performance drop or a possible reset of game settings")),
     h("p", { class: "note" }, tr("Blackbox meldet sich nur bei diesen beiden Ereignissen, sonst nie.", "Blackbox only speaks up for these two events, never otherwise.")));
+}
+
+/// Library entries that are tools rather than games must not open sessions.
+function ignoredBlock() {
+  const msg = h("div", { class: "msg" });
+  const select = h("select", {}, h("option", { value: "" }, tr("Eintrag wählen …", "Choose an entry …")));
+  const list = h("div", {});
+  const load = async () => {
+    const games = await backend.installedGames();
+    select.replaceChildren(h("option", { value: "" }, tr("Eintrag wählen …", "Choose an entry …")),
+      ...games.filter((g) => !g.ignored).map((g) => h("option", { value: g.id }, `${g.name} (${g.launcher})`)));
+    const ignored = games.filter((g) => g.ignored);
+    list.replaceChildren(ignored.length ? h("table", {}, h("tbody", {}, ignored.map((g) => {
+      const btn = h("button", { class: "btn small" }, tr("Wieder aufzeichnen", "Record again"));
+      btn.addEventListener("click", async () => { btn.disabled = true; await change(g.id, false); });
+      return h("tr", {}, h("td", {}, g.name), h("td", { class: "mono" }, g.id), h("td", { class: "num" }, btn));
+    }))) : h("p", { class: "note" }, tr("Nichts ignoriert.", "Nothing ignored.")));
+  };
+  const change = async (id, ignored) => {
+    try { await backend.setGameIgnored(id, ignored); await load(); }
+    catch (e) { msg.className = "msg bad"; msg.textContent = String(e); }
+  };
+  const btn = h("button", { class: "btn small" }, tr("Ignorieren", "Ignore"));
+  btn.addEventListener("click", () => { if (select.value) change(select.value, true); });
+  load().catch((e) => { msg.className = "msg bad"; msg.textContent = String(e); });
+  return h("div", { class: "card" },
+    h("p", { class: "note" }, tr("Manche Bibliothekseinträge sind keine Spiele (Hintergrundbild-Programme, Soundboards) und laufen dauerhaft. Ignorierte Einträge lösen keine Session aus.",
+      "Some library entries are not games (wallpaper tools, soundboards) and run all the time. Ignored entries do not open a session.")),
+    h("div", { class: "field" }, select, btn), msg, list);
 }
 
 function languageBlock() {
@@ -724,7 +890,7 @@ function languageBlock() {
   select.addEventListener("change", async () => {
     select.disabled = true;
     try { await backend.setLanguage(select.value); await refresh(); }
-    catch (e) { window.alert(String(e)); }
+    catch (e) { toast(String(e)); }
     select.disabled = false;
   });
   return h("div", { class: "card" },
@@ -781,6 +947,8 @@ function settingsView() {
     autostartBlock(),
     h("h2", {}, tr("Benachrichtigungen", "Notifications")),
     notificationsBlock(),
+    h("h2", {}, tr("Ignorierte Einträge", "Ignored entries")),
+    ignoredBlock(),
     h("h2", {}, tr("Speicherorte", "Storage")),
     h("div", { class: "card" }, h("div", { class: "kv" },
       h("div", { class: "k" }, tr("Datenbank", "Database")), h("div", { class: "mono" }, data.database),
@@ -808,6 +976,32 @@ function welcomeView() {
 
 // ---- wiring ----------------------------------------------------------------
 
+/// Short message at the bottom of the window instead of a blocking dialog.
+function toast(text, kind = "bad") {
+  const box = document.getElementById("toast") || document.body.appendChild(h("div", { id: "toast", role: "status" }));
+  const item = h("div", { class: `toast ${kind}` }, text);
+  box.append(item);
+  setTimeout(() => item.remove(), 6000);
+}
+
+/// The settings file could not be read: Blackbox runs with defaults until
+/// it is reset (the broken file is kept next to it).
+function configErrorCard() {
+  if (!data.config_error) return null;
+  const btn = h("button", { class: "btn small" }, tr("Einstellungen zurücksetzen", "Reset settings"));
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try { await backend.resetConfig(); toast(tr("Einstellungen zurückgesetzt. Die alte Datei wurde aufbewahrt.", "Settings reset. The old file was kept."), "good"); await refresh(); }
+    catch (e) { btn.disabled = false; toast(String(e)); }
+  });
+  return h("div", { class: "card alert" },
+    h("h3", {}, tr("Die Einstellungsdatei ist beschädigt", "The settings file is damaged")),
+    h("p", { class: "note" }, tr("Blackbox nutzt vorerst die Standardwerte. Beim Zurücksetzen wird die beschädigte Datei als Sicherung aufbewahrt.",
+      "Blackbox uses the defaults for now. Resetting keeps the damaged file as a backup.")),
+    h("p", { class: "note" }, data.config_error),
+    btn);
+}
+
 function render() {
   if (view.kind === "auto") {
     const g = data.games.find((g) => g.regressed) || data.games[0];
@@ -827,7 +1021,7 @@ function render() {
   else content = welcomeView();
   renderStatus();
   renderSidebar();
-  document.getElementById("main").replaceChildren(...content);
+  document.getElementById("main").replaceChildren(...[configErrorCard(), ...content].filter(Boolean));
 }
 
 function show(next) {
@@ -845,7 +1039,7 @@ async function refresh(rerender = true) {
     return;
   }
   // Do not re-render the settings form while the user is typing in it.
-  const busy = (view.kind === "settings" && document.activeElement?.tagName === "INPUT") ||
+  const busy = (["INPUT", "SELECT"].includes(document.activeElement?.tagName) && view.kind !== "game") ||
     (view.kind === "vault" && document.querySelector(".diff-panel table, .transfer table"));
   if (rerender && busy) {
     renderStatus();
@@ -864,6 +1058,15 @@ for (const btn of document.querySelectorAll(".nav-item[data-view]")) {
   btn.addEventListener("click", () => show({ kind: btn.dataset.view }));
 }
 
-backend.onUpdate(() => refresh());
-setInterval(refresh, 60_000);
+// While the window is hidden in the tray (usually while playing) nothing is
+// rebuilt; it catches up as soon as it is shown again.
+let stale = false;
+const refreshIfVisible = () => {
+  if (document.visibilityState === "hidden") { stale = true; return; }
+  stale = false;
+  refresh();
+};
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && stale) refreshIfVisible(); });
+backend.onUpdate(refreshIfVisible);
+setInterval(refreshIfVisible, 60_000);
 refresh();

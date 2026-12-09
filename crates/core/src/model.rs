@@ -26,10 +26,14 @@ pub enum Category {
     /// A program that loaded the CPU during a session. Never journaled;
     /// only produced by the analysis.
     BackgroundLoad,
+    /// Resolution and refresh rate of the displays.
+    Display,
+    /// Speed and size of the memory modules.
+    Memory,
 }
 
 impl Category {
-    pub const ALL: [Category; 11] = [
+    pub const ALL: [Category; 13] = [
         Category::OsBuild,
         Category::WindowsUpdate,
         Category::GpuDriver,
@@ -41,6 +45,8 @@ impl Category {
         Category::GameBuild,
         Category::GameConfig,
         Category::BackgroundLoad,
+        Category::Display,
+        Category::Memory,
     ];
 
     /// Stable identifier used in the database.
@@ -57,11 +63,20 @@ impl Category {
             Category::GameBuild => "game_build",
             Category::GameConfig => "game_config",
             Category::BackgroundLoad => "background_load",
+            Category::Display => "display",
+            Category::Memory => "memory",
         }
     }
 
     pub fn parse(s: &str) -> Option<Category> {
         Category::ALL.into_iter().find(|c| c.as_str() == s)
+    }
+
+    /// Entries of this category that are missing in a scan are kept as they
+    /// were instead of being reported as removed: a monitor that is switched
+    /// off is not a change of the PC.
+    pub fn keeps_missing(self) -> bool {
+        matches!(self, Category::Display)
     }
 
     /// Human readable name in the current language.
@@ -79,6 +94,8 @@ impl Category {
             Category::GameBuild => t("Spiel-Version", "Game version"),
             Category::GameConfig => t("Spieleinstellungen", "Game settings"),
             Category::BackgroundLoad => t("Hintergrundlast", "Background load"),
+            Category::Display => t("Bildschirm", "Display"),
+            Category::Memory => t("Arbeitsspeicher", "Memory"),
         }
     }
 }
@@ -95,18 +112,8 @@ pub struct Fact {
 }
 
 impl Fact {
-    pub fn new(
-        category: Category,
-        key: impl Into<String>,
-        label: impl Into<String>,
-        value: impl Into<String>,
-    ) -> Self {
-        Fact {
-            category,
-            key: key.into(),
-            label: label.into(),
-            value: value.into(),
-        }
+    pub fn new(category: Category, key: impl Into<String>, label: impl Into<String>, value: impl Into<String>) -> Self {
+        Fact { category, key: key.into(), label: label.into(), value: value.into() }
     }
 }
 
@@ -174,6 +181,22 @@ pub struct SessionMetrics {
     pub median_frametime_ms: f64,
     /// Frames that took more than 2.5x the median frame time, per minute.
     pub stutters_per_min: f64,
+    /// Seconds of gameplay the figures are based on (foreground, typical
+    /// frame rate). 0 for sessions measured before this was recorded.
+    #[serde(default)]
+    pub active_secs: f64,
+}
+
+/// The user undid a suspected change after a slow session; the next session
+/// shows whether that was the cause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CounterTest {
+    pub id: i64,
+    pub session_id: i64,
+    pub category: Category,
+    pub key: String,
+    pub label: String,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,6 +215,10 @@ pub struct Session {
     /// Number of background-load samples (`None` = not recorded).
     #[serde(default)]
     pub load_samples: Option<u32>,
+    /// The user accepted this session as the new normal: sessions before it
+    /// no longer count as baseline.
+    #[serde(default)]
+    pub rebaseline: bool,
 }
 
 impl Session {

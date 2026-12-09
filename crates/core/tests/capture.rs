@@ -15,21 +15,23 @@ use blackbox_core::model::Game;
 use blackbox_core::monitor::{Monitor, MonitorEvent};
 use blackbox_core::store::Store;
 
+/// Build the stand-in and let Cargo say where it put it: the layout of the
+/// target folder differs between Cargo versions.
 fn fake_presentmon() -> PathBuf {
-    // target/<profile>/deps/capture-xxxx.exe -> target/<profile>/examples/
-    let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
-    let path = profile_dir.join("examples").join("fake_presentmon.exe");
-    if !path.is_file() {
-        // A full `cargo test` builds examples; a filtered run may not.
-        let mut cmd = std::process::Command::new(env!("CARGO"));
-        cmd.args(["build", "-p", "blackbox-core", "--example", "fake_presentmon"]);
-        if profile_dir.ends_with("release") {
-            cmd.arg("--release");
-        }
-        assert!(cmd.status().unwrap().success(), "fake_presentmon could not be built");
+    let mut cmd = std::process::Command::new(env!("CARGO"));
+    cmd.args(["build", "-p", "blackbox-core", "--example", "fake_presentmon", "--message-format=json"]);
+    if !cfg!(debug_assertions) {
+        cmd.arg("--release");
     }
-    assert!(path.is_file(), "{} fehlt", path.display());
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "fake_presentmon could not be built: {}", String::from_utf8_lossy(&out.stderr));
+    let path = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|m| m["target"]["name"] == "fake_presentmon")
+        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
+        .expect("cargo reported no executable for fake_presentmon");
+    assert!(path.is_file(), "{} is missing", path.display());
     path
 }
 
@@ -45,8 +47,16 @@ fn scenario(cfg_lines: &str) -> Scenario {
     let dir = tempfile::tempdir().unwrap();
     let captures = dir.path().join("captures");
     fs::create_dir_all(&captures).unwrap();
-    fs::write(captures.join("fake.cfg"), cfg_lines.replace("{exe}", &exe.file_name().unwrap().to_string_lossy())).unwrap();
-    let config = Config { presentmon_path: Some(fake_presentmon()), min_frames: 200, ..Config::default() };
+    fs::write(captures.join("fake.cfg"), cfg_lines.replace("{exe}", &exe.file_name().unwrap().to_string_lossy()))
+        .unwrap();
+    // The test process is not a foreground window and plays only briefly.
+    let config = Config {
+        presentmon_path: Some(fake_presentmon()),
+        min_frames: 200,
+        min_active_secs: 0,
+        foreground_only: false,
+        ..Config::default()
+    };
     let game = Game {
         id: "test:self".into(),
         name: "Testspiel".into(),
@@ -74,11 +84,17 @@ fn end(s: &mut Scenario, t0: i64) -> MonitorEvent {
 fn capture_pipeline_with_presentmon_stand_in() {
     // --- normal session: 4 ms per frame = 250 FPS ---
     // A busy background program runs meanwhile; it must show up as load.
-    #[allow(clippy::zombie_processes)] // killed below once the session is measured
-    let mut burner = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", "$e=(Get-Date).AddSeconds(15); while((Get-Date) -lt $e){}"])
-        .spawn()
-        .unwrap();
+    // Load counts as a share of the whole CPU and one busy loop fills one
+    // core, so many-core machines get several (processes of one name add up).
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut burners: Vec<_> = (0..cores.div_ceil(25))
+        .map(|_| {
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", "$e=(Get-Date).AddSeconds(15); while((Get-Date) -lt $e){}"])
+                .spawn()
+                .unwrap()
+        })
+        .collect();
     std::thread::sleep(Duration::from_millis(1200));
     let mut s = scenario("app={exe}\nft=4.0\n");
     let started = s.monitor.poll(&s.store, 1000).unwrap();
@@ -105,17 +121,43 @@ fn capture_pipeline_with_presentmon_stand_in() {
     assert_eq!(stored.capture_note, None);
     assert!(stored.load_samples.is_some(), "background load is sampled during the session");
     let load = s.store.session_load(session_id).unwrap();
-    let _ = burner.kill();
+    for b in &mut burners {
+        let _ = b.kill();
+        let _ = b.wait();
+    }
     let ps = load.iter().find(|p| p.name.eq_ignore_ascii_case("powershell.exe"));
     assert!(ps.is_some_and(|p| p.avg_cpu >= 1.0), "busy background program not measured: {load:?}");
-    assert!(load.iter().all(|p| !p.name.to_lowercase().starts_with("capture")), "the game itself is never background load");
+    assert!(
+        load.iter().all(|p| !p.name.to_lowercase().starts_with("capture")),
+        "the game itself is never background load"
+    );
 
     // The raw capture is deleted, the arguments match the real tool.
-    assert!(!s.captures.join(format!("session-{session_id}.csv")).exists());
+    let leftovers: Vec<_> = fs::read_dir(&s.captures)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("session-"))
+        .collect();
+    assert!(leftovers.is_empty(), "raw captures left behind: {leftovers:?}");
     let args = fs::read_to_string(s.captures.join("args.txt")).unwrap();
-    for expected in ["--output_file", "--session_name", "BlackboxCapture", "--stop_existing_session", "--no_track_gpu"] {
+    for expected in [
+        "--output_file",
+        "--session_name",
+        "BlackboxCapture",
+        "--stop_existing_session",
+        "--no_track_gpu",
+        "--qpc_time_ms",
+    ] {
         assert!(args.lines().any(|l| l == expected), "missing argument {expected}: {args}");
     }
+    // Only the game's own executable is recorded.
+    let exe_name = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    let lines: Vec<&str> = args.lines().collect();
+    assert!(
+        lines.windows(2).any(|w| w[0] == "--process_name" && w[1].eq_ignore_ascii_case(&exe_name)),
+        "capture not limited to the game: {args}"
+    );
 
     // --- PresentMon without rights: exits at once ---
     let mut s = scenario("fail=1\n");
@@ -132,7 +174,13 @@ fn capture_pipeline_with_presentmon_stand_in() {
 
     // --- too short to judge ---
     let mut s = scenario("app={exe}\nft=4.0\n");
-    let cfg = Config { presentmon_path: Some(fake_presentmon()), min_frames: 1_000_000, ..Config::default() };
+    let cfg = Config {
+        presentmon_path: Some(fake_presentmon()),
+        min_frames: 1_000_000,
+        min_active_secs: 0,
+        foreground_only: false,
+        ..Config::default()
+    };
     let game = Game {
         id: "test:self".into(),
         name: "Testspiel".into(),

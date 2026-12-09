@@ -19,8 +19,15 @@ pub const MIN_SUSPECT_CPU: f64 = 2.0;
 /// Processes that are part of measuring or of Windows itself and are never
 /// reported (lower-case executable names).
 const IGNORED: &[&str] = &[
-    "system idle process", "idle", "system", "registry", "memory compression", "secure system",
-    "blackbox-app.exe", "blackbox.exe", "presentmon.exe",
+    "system idle process",
+    "idle",
+    "system",
+    "registry",
+    "memory compression",
+    "secure system",
+    "blackbox-app.exe",
+    "blackbox.exe",
+    "presentmon.exe",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,15 +165,12 @@ mod tests {
 
     #[test]
     fn suspects_are_new_or_much_higher_processes() {
-        let good = vec![
-            vec![load("discord.exe", 3.0), load("search.exe", 1.0)],
-            vec![load("discord.exe", 3.5)],
-        ];
+        let good = vec![vec![load("discord.exe", 3.0), load("search.exe", 1.0)], vec![load("discord.exe", 3.5)]];
         let slow = vec![
-            load("discord.exe", 4.0),   // normal level
-            load("search.exe", 9.0),    // 9x higher
-            load("updater.exe", 6.0),   // new
-            load("helper.exe", 1.5),    // too small
+            load("discord.exe", 4.0), // normal level
+            load("search.exe", 9.0),  // 9x higher
+            load("updater.exe", 6.0), // new
+            load("helper.exe", 1.5),  // too small
         ];
         let s = background_suspects(&slow, &good);
         let names: Vec<_> = s.iter().map(|x| x.process.name.as_str()).collect();

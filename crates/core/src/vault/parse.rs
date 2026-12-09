@@ -286,7 +286,11 @@ pub fn parse(bytes: &[u8], file_name: &str) -> Content {
         "json" => parse_json(&text).unwrap_or_else(|| parse_lines(&text)),
         "cfg" => parse_cfg(&text),
         "vcfg" | "vdf" | "txt" | "lst" => parse_kv(&text).unwrap_or_else(|| {
-            if ext == "txt" || ext == "lst" { parse_cfg(&text) } else { parse_lines(&text) }
+            if ext == "txt" || ext == "lst" {
+                parse_cfg(&text)
+            } else {
+                parse_lines(&text)
+            }
         }),
         _ => parse_lines(&text),
     };
@@ -299,12 +303,9 @@ pub fn diff(old: &Entries, new: &Entries) -> Vec<KeyChange> {
     for (k, v) in old {
         match new.get(k) {
             None => out.push(KeyChange { key: k.clone(), old: Some(v.clone()), new: None, class: classify(k) }),
-            Some(nv) if nv != v => out.push(KeyChange {
-                key: k.clone(),
-                old: Some(v.clone()),
-                new: Some(nv.clone()),
-                class: classify(k),
-            }),
+            Some(nv) if nv != v => {
+                out.push(KeyChange { key: k.clone(), old: Some(v.clone()), new: Some(nv.clone()), class: classify(k) })
+            }
             Some(_) => {}
         }
     }

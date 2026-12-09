@@ -42,9 +42,16 @@ CREATE TABLE IF NOT EXISTS snapshots (
     total         INTEGER NOT NULL DEFAULT 0,
     is_binary     INTEGER NOT NULL DEFAULT 0,
     build_changed INTEGER NOT NULL DEFAULT 0,
-    reset_likely  INTEGER NOT NULL DEFAULT 0
+    reset_likely  INTEGER NOT NULL DEFAULT 0,
+    critical      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_file ON snapshots(file_id, id);
+CREATE TABLE IF NOT EXISTS key_changes (
+    file_id INTEGER NOT NULL,
+    key     TEXT NOT NULL,
+    changes INTEGER NOT NULL,
+    PRIMARY KEY (file_id, key)
+);
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -88,12 +95,21 @@ pub struct DiffSummary {
     /// The game was updated between the two versions.
     pub build_changed: bool,
     pub reset_likely: bool,
+    /// Changed settings that alone can wreck how the game runs (refresh
+    /// rate, resolution, window mode, V-Sync, frame limit).
+    pub critical: usize,
 }
 
 impl DiffSummary {
     /// Text in the current language.
     pub fn describe(&self) -> String {
-        crate::i18n::changed_text(self.changed as i64, self.total as i64, self.reset_likely, self.build_changed, self.binary)
+        crate::i18n::changed_text(
+            self.changed as i64,
+            self.total as i64,
+            self.reset_likely,
+            self.build_changed,
+            self.binary,
+        )
     }
 
     /// Language-neutral code for the change journal.
@@ -102,18 +118,40 @@ impl DiffSummary {
     }
 }
 
+/// A setting is volatile when it changed in at least this many earlier
+/// versions of its file ...
+pub const VOLATILE_MIN_CHANGES: i64 = 3;
+/// ... and in at least this share of all earlier changes of the file. Games
+/// rewrite such values on every start (counters, last-used state); they say
+/// nothing about what the player or a patch did.
+pub const VOLATILE_MIN_SHARE: f64 = 0.5;
+
 /// Compare two versions of a file and judge whether it looks like a reset.
 pub fn summarize(file_name: &str, old: &[u8], new: &[u8], build_changed: bool) -> DiffSummary {
-    let (Content::Text(a), Content::Text(b)) = (parse::parse(old, file_name), parse::parse(new, file_name))
-    else {
-        return DiffSummary { changed: 1, total: 1, binary: true, build_changed, reset_likely: false };
+    summarize_with(file_name, old, new, build_changed, |_| false).0
+}
+
+/// Like `summarize`, ignoring settings for which `is_volatile` is true
+/// (critical settings always count). Also returns all differing settings.
+fn summarize_with(
+    file_name: &str,
+    old: &[u8],
+    new: &[u8],
+    build_changed: bool,
+    is_volatile: impl Fn(&str) -> bool,
+) -> (DiffSummary, Vec<KeyChange>) {
+    let (Content::Text(a), Content::Text(b)) = (parse::parse(old, file_name), parse::parse(new, file_name)) else {
+        let summary = DiffSummary { changed: 1, total: 1, binary: true, build_changed, ..DiffSummary::default() };
+        return (summary, Vec::new());
     };
-    let changed = parse::diff(&a, &b).len();
+    let changes = parse::diff(&a, &b);
+    let critical = changes.iter().filter(|c| selective::is_critical(&c.key)).count();
+    let changed = changes.iter().filter(|c| selective::is_critical(&c.key) || !is_volatile(&c.key)).count();
     let total = parse::union_len(&a, &b);
     // Many settings changing at once is unusual for a user tweaking one
     // option; together with a game update it is a strong reset signal.
     let reset_likely = (changed >= 5 && changed * 10 >= total * 3) || (build_changed && changed >= 3);
-    DiffSummary { changed, total, binary: false, build_changed, reset_likely }
+    (DiffSummary { changed, total, binary: false, build_changed, reset_likely, critical }, changes)
 }
 
 /// A config file Blackbox watches.
@@ -134,6 +172,10 @@ pub struct VaultEvent {
     pub file_name: String,
     pub snapshot_id: i64,
     pub summary: DiffSummary,
+    /// The critical settings that changed, with old and new value.
+    pub critical: Vec<KeyChange>,
+    /// Refresh rate the game is set to in the new version, if the file has one.
+    pub game_hz: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -193,10 +235,7 @@ pub struct RestoreOutcome {
 }
 
 pub fn file_name_of(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string())
+    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -204,9 +243,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 struct Latest {
+    id: i64,
     hash: String,
     build: Option<String>,
+    /// A `changed` snapshot whose differences were all volatile.
+    silent: bool,
 }
+
+/// Likely resets and critical changes stay together with the version before
+/// them, but only this many of the newest per file.
+const KEEP_PINNED: usize = 20;
 
 pub struct Vault {
     conn: Connection,
@@ -221,6 +267,11 @@ impl Vault {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        // Vaults of earlier versions lack the column.
+        let has_critical = conn.prepare("SELECT critical FROM snapshots LIMIT 0").is_ok();
+        if !has_critical {
+            conn.execute_batch("ALTER TABLE snapshots ADD COLUMN critical INTEGER NOT NULL DEFAULT 0")?;
+        }
         Ok(Vault { conn, blobs })
     }
 
@@ -242,7 +293,8 @@ impl Vault {
     }
 
     fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {
-        fs::read(self.blob_path(hash)).map_err(|e| Error::Other(crate::tr!("Sicherung {hash} fehlt: {e}", "Backup {hash} is missing: {e}")))
+        fs::read(self.blob_path(hash))
+            .map_err(|e| Error::Other(crate::tr!("Sicherung {hash} fehlt: {e}", "Backup {hash} is missing: {e}")))
     }
 
     fn file_id(&self, f: &TrackedFile) -> Result<i64> {
@@ -259,11 +311,44 @@ impl Vault {
         Ok(self
             .conn
             .query_row(
-                "SELECT hash, game_build FROM snapshots WHERE file_id = ?1 ORDER BY id DESC LIMIT 1",
+                "SELECT id, hash, game_build, reason = 'changed' AND changed = 0 AND is_binary = 0
+                 FROM snapshots WHERE file_id = ?1 ORDER BY id DESC LIMIT 1",
                 [file_id],
-                |r| Ok(Latest { hash: r.get(0)?, build: r.get(1)? }),
+                |r| Ok(Latest { id: r.get(0)?, hash: r.get(1)?, build: r.get(2)?, silent: r.get(3)? }),
             )
             .optional()?)
+    }
+
+    /// Settings of a file that change on (almost) every start.
+    fn volatile_keys(&self, file_id: i64) -> Result<std::collections::HashSet<String>> {
+        let file_changes: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM snapshots WHERE file_id = ?1 AND reason = 'changed'",
+            [file_id],
+            |r| r.get(0),
+        )?;
+        let mut stmt =
+            self.conn.prepare("SELECT key, changes FROM key_changes WHERE file_id = ?1 AND changes >= ?2")?;
+        let rows = stmt
+            .query_map(params![file_id, VOLATILE_MIN_CHANGES], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = std::collections::HashSet::new();
+        for row in rows {
+            let (key, changes) = row?;
+            if changes as f64 >= file_changes as f64 * VOLATILE_MIN_SHARE && !selective::is_critical(&key) {
+                out.insert(key);
+            }
+        }
+        Ok(out)
+    }
+
+    fn count_key_changes(&self, file_id: i64, keys: &[String]) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "INSERT INTO key_changes (file_id, key, changes) VALUES (?1, ?2, 1)
+             ON CONFLICT(file_id, key) DO UPDATE SET changes = changes + 1",
+        )?;
+        for key in keys {
+            stmt.execute(params![file_id, key])?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -279,8 +364,8 @@ impl Vault {
     ) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO snapshots (file_id, taken_at, hash, size, game_build, reason,
-                                    changed, total, is_binary, build_changed, reset_likely)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                    changed, total, is_binary, build_changed, reset_likely, critical)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 file_id,
                 now,
@@ -292,36 +377,51 @@ impl Vault {
                 s.total as i64,
                 s.binary,
                 s.build_changed,
-                s.reset_likely
+                s.reset_likely,
+                s.critical as i64
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Delete a blob once no snapshot refers to it any more.
+    fn drop_blob_if_unused(&self, hash: &str) -> Result<()> {
+        let used =
+            self.conn.query_row("SELECT 1 FROM snapshots WHERE hash = ?1 LIMIT 1", [hash], |_| Ok(())).optional()?;
+        if used.is_none() {
+            let _ = fs::remove_file(self.blob_path(hash));
+        }
+        Ok(())
+    }
+
+    /// Keep the newest `KEEP_SNAPSHOTS` snapshots of a file plus the ones
+    /// worth going back to: the baseline and the last version before a
+    /// likely reset or a critical change.
     fn prune(&self, file_id: i64) -> Result<()> {
-        let keep = "SELECT id FROM snapshots WHERE file_id = ?1 ORDER BY id DESC LIMIT ?2";
-        let mut stmt = self
-            .conn
-            .prepare(&format!("SELECT DISTINCT hash FROM snapshots WHERE file_id = ?1 AND id NOT IN ({keep})"))?;
-        let hashes: Vec<String> = stmt
-            .query_map(params![file_id, KEEP_SNAPSHOTS], |r| r.get(0))?
+        let mut stmt = self.conn.prepare(
+            "SELECT id, hash, reason = 'baseline', reset_likely != 0 OR critical > 0
+             FROM snapshots WHERE file_id = ?1 ORDER BY id",
+        )?;
+        let rows: Vec<(i64, String, bool, bool)> = stmt
+            .query_map([file_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        if hashes.is_empty() {
+        let keep_from = rows.len().saturating_sub(KEEP_SNAPSHOTS as usize);
+        if keep_from == 0 {
             return Ok(());
         }
-        self.conn.execute(
-            &format!("DELETE FROM snapshots WHERE file_id = ?1 AND id NOT IN ({keep})"),
-            params![file_id, KEEP_SNAPSHOTS],
-        )?;
-        for hash in hashes {
-            let used: bool = self
-                .conn
-                .query_row("SELECT 1 FROM snapshots WHERE hash = ?1 LIMIT 1", [&hash], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if !used {
-                let _ = fs::remove_file(self.blob_path(&hash));
-            }
+        // Both of each pair stay: the good version and the reset itself.
+        // Pruning runs after every new version, so pinning only the earlier
+        // one would lose it as soon as the reset left the window.
+        let mut pairs: Vec<[i64; 2]> = rows.windows(2).filter(|w| w[1].3).map(|w| [w[0].0, w[1].0]).collect();
+        pairs.drain(..pairs.len().saturating_sub(KEEP_PINNED));
+        let pinned: Vec<i64> = pairs.concat();
+        let doomed: Vec<&(i64, String, bool, bool)> =
+            rows[..keep_from].iter().filter(|(id, _, baseline, _)| !baseline && !pinned.contains(id)).collect();
+        for (id, _, _, _) in &doomed {
+            self.conn.execute("DELETE FROM snapshots WHERE id = ?1", [id])?;
+        }
+        for (_, hash, _, _) in doomed {
+            self.drop_blob_if_unused(hash)?;
         }
         Ok(())
     }
@@ -358,7 +458,15 @@ impl Vault {
             match self.latest(file_id)? {
                 None => {
                     self.put_blob(&hash, &bytes)?;
-                    self.insert_snapshot(file_id, now, &hash, bytes.len(), build, Reason::Baseline, &DiffSummary::default())?;
+                    self.insert_snapshot(
+                        file_id,
+                        now,
+                        &hash,
+                        bytes.len(),
+                        build,
+                        Reason::Baseline,
+                        &DiffSummary::default(),
+                    )?;
                 }
                 Some(last) if last.hash == hash => {}
                 Some(last) => {
@@ -366,17 +474,51 @@ impl Vault {
                     let old = self.read_blob(&last.hash).unwrap_or_default();
                     let build_changed = matches!((last.build.as_deref(), build), (Some(a), Some(b)) if a != b);
                     let file_name = file_name_of(&f.path.to_string_lossy());
-                    let summary = summarize(&file_name, &old, &bytes, build_changed);
-                    let id = self.insert_snapshot(file_id, now, &hash, bytes.len(), build, Reason::Changed, &summary)?;
+                    let volatile = self.volatile_keys(file_id)?;
+                    let (summary, changes) =
+                        summarize_with(&file_name, &old, &bytes, build_changed, |k| volatile.contains(k));
+                    let keys: Vec<String> = changes.iter().map(|c| c.key.clone()).collect();
+                    self.count_key_changes(file_id, &keys)?;
+                    let silent = !summary.binary && summary.changed == 0;
+                    if silent && last.silent {
+                        // Only values the game rewrites by itself changed, again:
+                        // update the previous such snapshot instead of piling up
+                        // versions that would push the useful ones out.
+                        self.conn.execute(
+                            "UPDATE snapshots SET hash = ?2, size = ?3, taken_at = ?4, game_build = ?5,
+                                 total = ?6, build_changed = ?7
+                             WHERE id = ?1",
+                            params![
+                                last.id,
+                                hash,
+                                bytes.len() as i64,
+                                now,
+                                build,
+                                summary.total as i64,
+                                summary.build_changed
+                            ],
+                        )?;
+                        self.drop_blob_if_unused(&last.hash)?;
+                        continue;
+                    }
+                    let id =
+                        self.insert_snapshot(file_id, now, &hash, bytes.len(), build, Reason::Changed, &summary)?;
                     self.prune(file_id)?;
-                    // Pure formatting changes (same settings) are stored silently.
-                    if summary.binary || summary.changed > 0 {
+                    // Pure formatting changes and changes of volatile settings only
+                    // are stored silently.
+                    if !silent {
+                        let game_hz = match parse::parse(&bytes, &file_name) {
+                            Content::Text(entries) => selective::configured_refresh_hz(&entries),
+                            Content::Binary => None,
+                        };
                         events.push(VaultEvent {
                             game_id: f.game_id.clone(),
                             game_name: f.game_name.clone(),
                             file_name: f.label.clone(),
                             snapshot_id: id,
                             summary,
+                            critical: changes.into_iter().filter(|c| selective::is_critical(&c.key)).collect(),
+                            game_hz,
                         });
                     }
                 }
@@ -387,7 +529,7 @@ impl Vault {
 
     fn snapshots_of(&self, file_id: i64) -> Result<Vec<SnapshotInfo>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, taken_at, reason, size, game_build, changed, total, is_binary, build_changed, reset_likely
+            "SELECT id, taken_at, reason, size, game_build, changed, total, is_binary, build_changed, reset_likely, critical
              FROM snapshots WHERE file_id = ?1 ORDER BY id DESC",
         )?;
         let mut list: Vec<SnapshotInfo> = stmt
@@ -404,6 +546,7 @@ impl Vault {
                         binary: r.get(7)?,
                         build_changed: r.get(8)?,
                         reset_likely: r.get(9)?,
+                        critical: r.get::<_, i64>(10)?.max(0) as usize,
                     },
                     current: false,
                 })
@@ -417,9 +560,9 @@ impl Vault {
 
     /// Everything the vault knows, grouped by game and sorted by name.
     pub fn overview(&self) -> Result<Vec<GameVault>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, game_id, game_name, path, label FROM files ORDER BY game_name COLLATE NOCASE, label, path")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, game_id, game_name, path, label FROM files ORDER BY game_name COLLATE NOCASE, label, path",
+        )?;
         let rows: Vec<(i64, String, String, String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -437,7 +580,13 @@ impl Vault {
             let idx = match games.iter().position(|g| g.game_id == game_id) {
                 Some(i) => i,
                 None => {
-                    games.push(GameVault { game_id, game_name, files: Vec::new(), last_change_at: None, reset_suspected: false });
+                    games.push(GameVault {
+                        game_id,
+                        game_name,
+                        files: Vec::new(),
+                        last_change_at: None,
+                        reset_suspected: false,
+                    });
                     games.len() - 1
                 }
             };
@@ -463,7 +612,12 @@ impl Vault {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
-            .ok_or_else(|| Error::Other(crate::tr!("Sicherung #{snapshot_id} existiert nicht", "Backup #{snapshot_id} does not exist")))?;
+            .ok_or_else(|| {
+                Error::Other(crate::tr!(
+                    "Sicherung #{snapshot_id} existiert nicht",
+                    "Backup #{snapshot_id} does not exist"
+                ))
+            })?;
         let previous: Option<(i64, String)> = self
             .conn
             .query_row(
@@ -494,7 +648,12 @@ impl Vault {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-            .ok_or_else(|| Error::Other(crate::tr!("Sicherung #{snapshot_id} existiert nicht", "Backup #{snapshot_id} does not exist")))
+            .ok_or_else(|| {
+                Error::Other(crate::tr!(
+                    "Sicherung #{snapshot_id} existiert nicht",
+                    "Backup #{snapshot_id} does not exist"
+                ))
+            })
     }
 
     fn snapshot_row(&self, snapshot_id: i64) -> Result<SnapRow> {
@@ -516,7 +675,12 @@ impl Vault {
                 },
             )
             .optional()?
-            .ok_or_else(|| Error::Other(crate::tr!("Sicherung #{snapshot_id} existiert nicht", "Backup #{snapshot_id} does not exist")))
+            .ok_or_else(|| {
+                Error::Other(crate::tr!(
+                    "Sicherung #{snapshot_id} existiert nicht",
+                    "Backup #{snapshot_id} does not exist"
+                ))
+            })
     }
 
     /// Write new content to a tracked file. The version currently on disk is
@@ -539,7 +703,15 @@ impl Vault {
             let current_hash = sha256_hex(&current);
             if latest.as_ref().is_none_or(|l| l.hash != current_hash) {
                 self.put_blob(&current_hash, &current)?;
-                self.insert_snapshot(file_id, now, &current_hash, current.len(), build.as_deref(), Reason::BeforeRestore, &DiffSummary::default())?;
+                self.insert_snapshot(
+                    file_id,
+                    now,
+                    &current_hash,
+                    current.len(),
+                    build.as_deref(),
+                    Reason::BeforeRestore,
+                    &DiffSummary::default(),
+                )?;
                 backed_up = true;
             }
         }
@@ -556,7 +728,15 @@ impl Vault {
         }
         let hash = sha256_hex(bytes);
         self.put_blob(&hash, bytes)?;
-        self.insert_snapshot(file_id, now, &hash, bytes.len(), build.as_deref(), Reason::Restored, &DiffSummary::default())?;
+        self.insert_snapshot(
+            file_id,
+            now,
+            &hash,
+            bytes.len(),
+            build.as_deref(),
+            Reason::Restored,
+            &DiffSummary::default(),
+        )?;
         self.prune(file_id)?;
         Ok(backed_up)
     }
@@ -579,20 +759,27 @@ impl Vault {
         let row = self.snapshot_row(snapshot_id)?;
         let label = row.label.clone();
         if !selective::supports_selective(&file_name_of(&row.path)) {
-            return Err(Error::Other(crate::tr!("Für {label} ist nur die vollständige Wiederherstellung möglich.", "{label} can only be restored completely.")));
+            return Err(Error::Other(crate::tr!(
+                "Für {label} ist nur die vollständige Wiederherstellung möglich.",
+                "{label} can only be restored completely."
+            )));
         }
         let target = PathBuf::from(&row.path);
-        let current = fs::read(&target)
-            .map_err(|e| {
-                let path = target.display();
-                Error::Other(crate::tr!("{path} ist nicht lesbar: {e}", "{path} cannot be read: {e}"))
-            })?;
+        let current = fs::read(&target).map_err(|e| {
+            let path = target.display();
+            Error::Other(crate::tr!("{path} ist nicht lesbar: {e}", "{path} cannot be read: {e}"))
+        })?;
         let old = self.read_blob(&row.hash)?;
-        let merged = selective::merge_personal(&current, &old, &file_name_of(&row.path))
-            .ok_or_else(|| Error::Other(crate::tr!("{label} konnte nicht ausgewertet werden.", "{label} could not be evaluated.")))?;
+        let merged = selective::merge_personal(&current, &old, &file_name_of(&row.path)).ok_or_else(|| {
+            Error::Other(crate::tr!("{label} konnte nicht ausgewertet werden.", "{label} could not be evaluated."))
+        })?;
         if merged.changed.is_empty() {
             return Err(Error::Other(
-                crate::i18n::t("Die persönlichen Einstellungen stimmen bereits überein.", "The personal settings already match.").into(),
+                crate::i18n::t(
+                    "Die persönlichen Einstellungen stimmen bereits überein.",
+                    "The personal settings already match.",
+                )
+                .into(),
             ));
         }
         let backed_up = self.write_version(row.file_id, &target, &merged.bytes, now)?;
@@ -603,7 +790,8 @@ impl Vault {
     /// `(file id, game id, game name, path, label)` of all tracked files.
     #[allow(clippy::type_complexity)]
     fn file_rows(&self) -> Result<Vec<(i64, String, String, String, String)>> {
-        let mut stmt = self.conn.prepare("SELECT id, game_id, game_name, path, label FROM files ORDER BY game_name, label")?;
+        let mut stmt =
+            self.conn.prepare("SELECT id, game_id, game_name, path, label FROM files ORDER BY game_name, label")?;
         let rows = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -640,7 +828,9 @@ impl Vault {
     /// and the result is a preview.
     pub fn import_profile(&mut self, profile: &Profile, apply: bool, now: Timestamp) -> Result<Vec<ImportItem>> {
         if profile.format != PROFILE_FORMAT {
-            return Err(Error::Other(crate::i18n::t("Die Datei ist kein Blackbox-Profil.", "The file is not a Blackbox profile.").into()));
+            return Err(Error::Other(
+                crate::i18n::t("Die Datei ist kein Blackbox-Profil.", "The file is not a Blackbox profile.").into(),
+            ));
         }
         let rows = self.file_rows()?;
         let mut items = Vec::new();
@@ -695,7 +885,8 @@ impl Vault {
                     skipped: None,
                 });
             }
-        }        Ok(items)
+        }
+        Ok(items)
     }
 }
 
@@ -837,6 +1028,38 @@ mod tests {
     }
 
     #[test]
+    fn settings_rewritten_on_every_start_stop_being_reported() {
+        let mut f = fixture();
+        let write = |f: &Fixture, counter: u32, sens: &str| {
+            fs::write(&f.file.path, format!("[S]\nLastRunCounter={counter}\nMouseSensitivity={sens}\nQuality=3\n"))
+                .unwrap();
+        };
+        write(&f, 0, "1.0");
+        f.vault.check(&[f.file.clone()], &builds("1"), 0).unwrap();
+        // The game bumps a counter on every start: reported three times ...
+        for i in 1..=3 {
+            write(&f, i, "1.0");
+            assert_eq!(f.vault.check(&[f.file.clone()], &builds("1"), i as i64).unwrap().len(), 1, "start {i}");
+        }
+        // ... then recognised as noise and stored silently.
+        for i in 4..=6 {
+            write(&f, i, "1.0");
+            assert!(f.vault.check(&[f.file.clone()], &builds("1"), i as i64).unwrap().is_empty(), "start {i}");
+        }
+        // A real change next to the noise is still reported, without the noise.
+        write(&f, 7, "2.5");
+        let ev = f.vault.check(&[f.file.clone()], &builds("1"), 7).unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].summary.changed, 1);
+        // The diff view keeps showing everything.
+        let d = f.vault.diff_with_previous(ev[0].snapshot_id).unwrap();
+        assert_eq!(d.changes.len(), 2);
+        // A setting changed now and then (1 of 8 changes) is not noise.
+        write(&f, 8, "3.0");
+        assert_eq!(f.vault.check(&[f.file.clone()], &builds("1"), 8).unwrap()[0].summary.changed, 1);
+    }
+
+    #[test]
     fn formatting_only_change_is_silent() {
         let mut f = fixture();
         fs::write(&f.file.path, "a=1\nb=2\n").unwrap();
@@ -919,7 +1142,11 @@ mod tests {
 
         // Several accounts on the target PC: an unlabelled match is ambiguous,
         // a labelled one goes only to the same account.
-        let other = TrackedFile { label: "GameUserSettings.ini · B".into(), path: pc2.file.path.with_file_name("b").join("GameUserSettings.ini"), ..pc2.file.clone() };
+        let other = TrackedFile {
+            label: "GameUserSettings.ini · B".into(),
+            path: pc2.file.path.with_file_name("b").join("GameUserSettings.ini"),
+            ..pc2.file.clone()
+        };
         fs::create_dir_all(other.path.parent().unwrap()).unwrap();
         fs::write(&other.path, "[S]\nMouseSensitivity=9\n").unwrap();
         pc2.vault.check(std::slice::from_ref(&other), &builds("1"), 310).unwrap();
@@ -960,22 +1187,125 @@ mod tests {
     #[test]
     fn old_snapshots_are_pruned_with_their_blobs() {
         let mut f = fixture();
+        // A new setting each time: every version is a real change.
         for i in 0..(KEEP_SNAPSHOTS + 5) {
-            fs::write(&f.file.path, format!("v={i}\n")).unwrap();
+            fs::write(
+                &f.file.path,
+                format!(
+                    "k{i}=1
+"
+                ),
+            )
+            .unwrap();
             f.vault.check(&[f.file.clone()], &builds("1"), i).unwrap();
         }
         let snaps = &f.vault.overview().unwrap()[0].files[0].snapshots;
-        assert_eq!(snaps.len() as i64, KEEP_SNAPSHOTS);
+        // The newest ones plus the baseline.
+        assert_eq!(snaps.len() as i64, KEEP_SNAPSHOTS + 1);
+        assert_eq!(snaps.last().unwrap().reason, Reason::Baseline);
         let blobs = walk_count(&f.vault.blobs);
-        assert_eq!(blobs as i64, KEEP_SNAPSHOTS);
+        assert_eq!(blobs as i64, KEEP_SNAPSHOTS + 1);
+    }
+
+    #[test]
+    fn versions_before_a_reset_survive_pruning() {
+        let mut f = fixture();
+        fs::write(&f.file.path, settings(&[1; 10])).unwrap();
+        f.vault.check(&[f.file.clone()], &builds("1"), 0).unwrap();
+        // The player's tuned version ...
+        fs::write(&f.file.path, settings(&[7, 1, 1, 1, 1, 1, 1, 1, 1, 1])).unwrap();
+        f.vault.check(&[f.file.clone()], &builds("1"), 1).unwrap();
+        let tuned = f.vault.overview().unwrap()[0].files[0].snapshots[0].id;
+        // ... is wiped by a reset, then the game is played for a long time.
+        fs::write(&f.file.path, settings(&[0; 10])).unwrap();
+        assert!(f.vault.check(&[f.file.clone()], &builds("2"), 2).unwrap()[0].summary.reset_likely);
+        for i in 0..(KEEP_SNAPSHOTS + 10) {
+            fs::write(
+                &f.file.path,
+                format!(
+                    "{}x{i}=1
+",
+                    settings(&[0; 10])
+                ),
+            )
+            .unwrap();
+            f.vault.check(&[f.file.clone()], &builds("2"), 3 + i).unwrap();
+        }
+        let snaps = &f.vault.overview().unwrap()[0].files[0].snapshots;
+        assert!(snaps.iter().any(|s| s.id == tuned), "the version before the reset is pinned");
+        assert_eq!(snaps.last().unwrap().reason, Reason::Baseline);
+        assert!(snaps.iter().any(|s| s.summary.reset_likely), "the reset itself stays as evidence");
+        assert_eq!(snaps.len() as i64, KEEP_SNAPSHOTS + 3);
+        f.vault.diff_with_previous(tuned).unwrap();
+    }
+
+    #[test]
+    fn values_rewritten_on_every_start_do_not_pile_up() {
+        let mut f = fixture();
+        for i in 0..40 {
+            fs::write(
+                &f.file.path,
+                format!(
+                    "[S]
+LastRunCounter={i}
+MouseSensitivity=1.0
+"
+                ),
+            )
+            .unwrap();
+            f.vault.check(&[f.file.clone()], &builds("1"), i).unwrap();
+        }
+        let snaps = &f.vault.overview().unwrap()[0].files[0].snapshots;
+        // Baseline, three reported starts, then one silent version kept current.
+        assert_eq!(snaps.len(), 5, "{snaps:?}");
+        assert!(snaps[0].current);
+        assert_eq!(snaps[0].taken_at, 39);
+        assert_eq!(walk_count(&f.vault.blobs), 5);
+        // Restoring the newest version gives back the file as it is.
+        let bytes = f.vault.read_blob(&f.vault.latest(1).unwrap().unwrap().hash).unwrap();
+        assert!(String::from_utf8(bytes).unwrap().contains("LastRunCounter=39"));
+    }
+
+    #[test]
+    fn critical_settings_are_always_reported() {
+        let mut f = fixture();
+        let write = |f: &Fixture, hz: u32, counter: u32| {
+            let text = format!(
+                "[D]
+RefreshRate={hz}
+LastRunCounter={counter}
+A=1
+B=1
+C=1
+D=1
+E=1
+F=1
+G=1
+"
+            );
+            fs::write(&f.file.path, text).unwrap();
+        };
+        write(&f, 480, 0);
+        f.vault.check(&[f.file.clone()], &builds("1"), 0).unwrap();
+        // The game keeps falling back to 60 Hz and the player keeps fixing it:
+        // the refresh rate changes in every version but never becomes noise.
+        for i in 1..=8 {
+            let hz = if i % 2 == 1 { 60 } else { 480 };
+            write(&f, hz, i);
+            let ev = f.vault.check(&[f.file.clone()], &builds("1"), i as i64).unwrap();
+            assert_eq!(ev.len(), 1, "change {i}");
+            assert_eq!(ev[0].summary.critical, 1);
+            assert!(!ev[0].summary.reset_likely);
+            assert_eq!(ev[0].critical.len(), 1);
+            assert_eq!(ev[0].critical[0].new.as_deref(), Some(hz.to_string().as_str()));
+            assert_eq!(ev[0].game_hz, Some(f64::from(hz)));
+        }
+        let stored = &f.vault.overview().unwrap()[0].files[0].snapshots[0];
+        assert_eq!(stored.summary.critical, 1);
     }
 
     fn walk_count(dir: &Path) -> usize {
-        fs::read_dir(dir)
-            .unwrap()
-            .flatten()
-            .map(|e| if e.path().is_dir() { walk_count(&e.path()) } else { 1 })
-            .sum()
+        fs::read_dir(dir).unwrap().flatten().map(|e| if e.path().is_dir() { walk_count(&e.path()) } else { 1 }).sum()
     }
 
     #[test]

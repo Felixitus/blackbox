@@ -4,11 +4,13 @@
 
 use serde::Serialize;
 
-use crate::analysis::{analyze_sessions, make_suspect, rank_suspects, sort_suspects, AnalysisConfig, SessionAnalysis, Suspect, Verdict};
+use crate::analysis::{
+    analyze_sessions, make_suspect, rank_suspects, sort_suspects, AnalysisConfig, SessionAnalysis, Suspect, Verdict,
+};
 use crate::error::{Error, Result};
 use crate::i18n;
 use crate::load::{background_suspects, ProcessLoad};
-use crate::model::{Category, ChangeEvent, ChangeKind, Session};
+use crate::model::{Category, ChangeEvent, ChangeKind, CounterTest, Session};
 use crate::store::Store;
 
 #[derive(Debug, Clone, Serialize)]
@@ -21,6 +23,36 @@ pub struct SessionReport {
     pub suspects: Vec<Suspect>,
     /// Programs that loaded the CPU during the session.
     pub load: Vec<ProcessLoad>,
+    /// Suspected changes the user undid, with the outcome so far.
+    pub countertests: Vec<CounterTestReport>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CounterTestStatus {
+    /// No session with frame data since the change was undone.
+    Pending,
+    /// Performance was back to normal in the next session.
+    Confirmed,
+    /// The next session was still slow: this was not the cause.
+    Refuted,
+    /// The sessions afterwards disagree (one normal, one slow).
+    Mixed,
+}
+
+/// Measured sessions after an undone change that decide a counter-test. One
+/// session alone can be an outlier, so its outcome counts as provisional.
+pub const COUNTERTEST_SESSIONS: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CounterTestReport {
+    pub test: CounterTest,
+    pub status: CounterTestStatus,
+    /// The latest session the outcome is based on.
+    pub decided_by: Option<i64>,
+    /// How many measured sessions it is based on (at most
+    /// `COUNTERTEST_SESSIONS`); fewer means provisional.
+    pub sessions: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,8 +78,7 @@ pub fn suspects_for(store: &Store, session: &Session, since: i64, baseline_ids: 
         .changes_between(since, until)?
         .into_iter()
         .filter(|c| {
-            c.detected_at <= session.started_at
-                || (c.category == Category::GameConfig && c.key == session.game_id)
+            c.detected_at <= session.started_at || (c.category == Category::GameConfig && c.key == session.game_id)
         })
         .collect();
     let mut suspects = rank_suspects(&changes, &session.game_id);
@@ -91,7 +122,14 @@ fn report_for(store: &Store, session: Session, a: SessionAnalysis) -> Result<Ses
         _ => Vec::new(),
     };
     let load = if session.load_samples.is_some() { store.session_load(session.id)? } else { Vec::new() };
-    Ok(SessionReport { session, verdict: a.verdict, last_good_at: a.last_good_at, suspects, load })
+    Ok(SessionReport {
+        session,
+        verdict: a.verdict,
+        last_good_at: a.last_good_at,
+        suspects,
+        load,
+        countertests: Vec::new(),
+    })
 }
 
 /// Report of one game, sessions oldest first.
@@ -102,6 +140,41 @@ pub fn game_report(store: &Store, game_id: &str, name: &str, cfg: &AnalysisConfi
     for (session, a) in sessions.into_iter().zip(analysis) {
         reports.push(report_for(store, session, a)?);
     }
+    // Counter-tests: the judged sessions after the change was undone decide
+    // whether it was the cause.
+    for i in 0..reports.len() {
+        let tests = store.countertests(reports[i].session.id)?;
+        let mut out = Vec::with_capacity(tests.len());
+        for test in tests {
+            let judged: Vec<(bool, i64)> = reports[i + 1..]
+                .iter()
+                .filter(|later| later.session.started_at >= test.created_at)
+                .filter_map(|later| match later.verdict {
+                    Verdict::Normal { .. } | Verdict::Improvement { .. } => Some((true, later.session.id)),
+                    Verdict::Regression { .. } => Some((false, later.session.id)),
+                    _ => None,
+                })
+                .take(COUNTERTEST_SESSIONS)
+                .collect();
+            let status = if judged.is_empty() {
+                CounterTestStatus::Pending
+            } else if judged.iter().all(|j| j.0) {
+                CounterTestStatus::Confirmed
+            } else if judged.iter().all(|j| !j.0) {
+                CounterTestStatus::Refuted
+            } else {
+                CounterTestStatus::Mixed
+            };
+            out.push(CounterTestReport {
+                status,
+                decided_by: judged.last().map(|j| j.1),
+                sessions: judged.len(),
+                test,
+            });
+        }
+        reports[i].countertests = out;
+    }
+
     let regressed = reports
         .iter()
         .rev()
@@ -112,11 +185,7 @@ pub fn game_report(store: &Store, game_id: &str, name: &str, cfg: &AnalysisConfi
 
 /// Reports for all games that have at least one session, sorted by name.
 pub fn game_reports(store: &Store, cfg: &AnalysisConfig) -> Result<Vec<GameReport>> {
-    store
-        .games_with_sessions()?
-        .into_iter()
-        .map(|(id, name)| game_report(store, &id, &name, cfg))
-        .collect()
+    store.games_with_sessions()?.into_iter().map(|(id, name)| game_report(store, &id, &name, cfg)).collect()
 }
 
 fn fmt_pct(v: f64) -> String {
@@ -146,15 +215,11 @@ fn change_text(c: &ChangeEvent) -> String {
 /// account names or autostart entries.
 pub fn session_report_text(store: &Store, session_id: i64, cfg: &AnalysisConfig) -> Result<String> {
     use crate::i18n::t;
-    let session = store
-        .session(session_id)?
-        .ok_or_else(|| Error::Other(crate::tr!("Session #{session_id} existiert nicht", "Session #{session_id} does not exist")))?;
+    let session = store.session(session_id)?.ok_or_else(|| {
+        Error::Other(crate::tr!("Session #{session_id} existiert nicht", "Session #{session_id} does not exist"))
+    })?;
     let game = game_report(store, &session.game_id, &session.game_name, cfg)?;
-    let r = game
-        .sessions
-        .into_iter()
-        .find(|r| r.session.id == session_id)
-        .expect("session belongs to its game");
+    let r = game.sessions.into_iter().find(|r| r.session.id == session_id).expect("session belongs to its game");
     let mut out = String::new();
     let title = match r.verdict {
         Verdict::Regression { .. } => t("Leistungseinbruch", "Performance drop"),
@@ -168,20 +233,44 @@ pub fn session_report_text(store: &Store, session_id: i64, cfg: &AnalysisConfig)
     out.push_str(&crate::tr!("Session vom {start}{duration}\n\n", "Session on {start}{duration}\n\n"));
 
     match (&r.session.metrics, &r.verdict) {
-        (Some(m), Verdict::Regression { baseline, avg_change, low_change } | Verdict::Improvement { baseline, avg_change, low_change }) => {
+        (
+            Some(m),
+            Verdict::Regression { baseline, avg_change, low_change, .. }
+            | Verdict::Improvement { baseline, avg_change, low_change },
+        ) => {
             let n = baseline.sessions;
             out.push_str(&crate::tr!(
                 "| | Diese Session | Basis ({n} Sessions) | Änderung |\n|---|---|---|---|\n",
                 "| | This session | Baseline ({n} sessions) | Change |\n|---|---|---|---|\n"
             ));
             let avg_label = t("Ø FPS", "Avg. FPS");
-            out.push_str(&format!("| {avg_label} | {:.0} | {:.0} | {} |\n", m.avg_fps, baseline.avg_fps, fmt_pct(*avg_change)));
-            out.push_str(&format!("| 1%-Low | {:.0} | {:.0} | {} |\n", m.p1_low_fps, baseline.p1_low_fps, fmt_pct(*low_change)));
+            out.push_str(&format!(
+                "| {avg_label} | {:.0} | {:.0} | {} |\n",
+                m.avg_fps,
+                baseline.avg_fps,
+                fmt_pct(*avg_change)
+            ));
+            out.push_str(&format!(
+                "| 1%-Low | {:.0} | {:.0} | {} |\n",
+                m.p1_low_fps,
+                baseline.p1_low_fps,
+                fmt_pct(*low_change)
+            ));
             let stutter = t("Ruckler/min", "Stutters/min");
-            out.push_str(&format!("| {stutter} | {:.1} | | |\n\n", m.stutters_per_min));
+            out.push_str(&format!(
+                "| {stutter} | {:.1} | {:.1} | {} |\n\n",
+                m.stutters_per_min,
+                baseline.stutters_per_min,
+                if baseline.stutters_per_min > 0.0 {
+                    fmt_pct(m.stutters_per_min / baseline.stutters_per_min - 1.0)
+                } else {
+                    String::new()
+                }
+            ));
         }
         (Some(m), _) => {
-            let (avg, low, st) = (format!("{:.0}", m.avg_fps), format!("{:.0}", m.p1_low_fps), format!("{:.1}", m.stutters_per_min));
+            let (avg, low, st) =
+                (format!("{:.0}", m.avg_fps), format!("{:.0}", m.p1_low_fps), format!("{:.1}", m.stutters_per_min));
             out.push_str(&crate::tr!(
                 "Ø {avg} FPS, 1%-Low {low}, {st} Ruckler/min\n\n",
                 "Avg. {avg} FPS, 1% low {low}, {st} stutters/min\n\n"
@@ -228,7 +317,10 @@ pub fn session_report_text(store: &Store, session_id: i64, cfg: &AnalysisConfig)
     }
     let updates = state.iter().filter(|f| f.category == Category::WindowsUpdate).count();
     if updates > 0 {
-        out.push_str(&crate::tr!("- Installierte Windows-Updates: {updates}\n", "- Installed Windows updates: {updates}\n"));
+        out.push_str(&crate::tr!(
+            "- Installierte Windows-Updates: {updates}\n",
+            "- Installed Windows updates: {updates}\n"
+        ));
     }
     let version = env!("CARGO_PKG_VERSION");
     out.push_str(&crate::tr!(
@@ -251,6 +343,7 @@ mod tests {
             p01_low_fps: fps * 0.5,
             median_frametime_ms: 1000.0 / fps,
             stutters_per_min: 0.0,
+            active_secs: 600.0,
         };
         store.finish_session(id, start + 600, Some(&m), None).unwrap();
     }
@@ -270,7 +363,15 @@ mod tests {
         store.save_session_load(5, 100, &[load("discord.exe", 3.2), load("MsMpEng.exe", 14.0)]).unwrap();
         // A config change of the game during the slow session, labelled with a Steam account.
         store
-            .record_change(Category::GameConfig, "steam:1", "Game: video.txt · SecretName", crate::model::ChangeKind::Modified, None, Some("9 von 20 Einträgen geändert – möglicher Reset"), 5100)
+            .record_change(
+                Category::GameConfig,
+                "steam:1",
+                "Game: video.txt · SecretName",
+                crate::model::ChangeKind::Modified,
+                None,
+                Some("9 von 20 Einträgen geändert – möglicher Reset"),
+                5100,
+            )
             .unwrap();
 
         let reports = game_reports(&store, &AnalysisConfig::default()).unwrap();
@@ -307,12 +408,68 @@ mod tests {
             play(&store, i * 1000, 100.0);
         }
         play(&store, 5000, 60.0);
-        let text = i18n::with_lang(i18n::Lang::En, || session_report_text(&store, 5, &AnalysisConfig::default())).unwrap();
+        let text =
+            i18n::with_lang(i18n::Lang::En, || session_report_text(&store, 5, &AnalysisConfig::default())).unwrap();
         assert!(text.starts_with("## Blackbox report: Game – Performance drop"), "{text}");
         assert!(text.contains("| Avg. FPS | 60 | 100 | −40 % |"), "{text}");
         assert!(text.contains("- Game Mode: on"), "system facts rendered in English: {text}");
         assert!(text.contains("Created with Blackbox"));
         assert!(!text.contains("Sitzung") && !text.contains("Änderung"), "{text}");
+    }
+
+    #[test]
+    fn countertest_is_decided_by_the_next_session() {
+        let mut store = Store::open_in_memory().unwrap();
+        let driver = |v: &str| vec![Fact::new(Category::GpuDriver, "gpu", "GPU", v)];
+        store.apply_scan(Category::GpuDriver, &driver("1"), 0).unwrap();
+        for i in 1..=4 {
+            play(&store, i * 1000, 100.0);
+        }
+        store.apply_scan(Category::GpuDriver, &driver("2"), 4500).unwrap();
+        play(&store, 5000, 60.0);
+        let status = |store: &Store| {
+            let r = game_reports(store, &AnalysisConfig::default()).unwrap();
+            r[0].sessions[4].countertests.iter().map(|c| (c.status, c.decided_by)).collect::<Vec<_>>()
+        };
+        assert!(status(&store).is_empty());
+
+        // The user rolls the driver back at t=5700 and says so.
+        store.add_countertest(5, Category::GpuDriver, "gpu", "GPU", 5700).unwrap();
+        assert_eq!(status(&store), vec![(CounterTestStatus::Pending, None)]);
+
+        // A session that started before the rollback decides nothing.
+        play(&store, 5650, 61.0);
+        assert_eq!(status(&store), vec![(CounterTestStatus::Pending, None)]);
+
+        // Back to normal afterwards: the driver was probably the cause ...
+        play(&store, 6000, 99.0);
+        assert_eq!(status(&store), vec![(CounterTestStatus::Confirmed, Some(7))]);
+        let sessions = |store: &Store| {
+            game_reports(store, &AnalysisConfig::default()).unwrap()[0].sessions[4].countertests[0].sessions
+        };
+        assert_eq!(sessions(&store), 1, "one session is provisional");
+        // ... and a second normal session settles it.
+        play(&store, 7000, 101.0);
+        assert_eq!(status(&store), vec![(CounterTestStatus::Confirmed, Some(8))]);
+        assert_eq!(sessions(&store), 2);
+        // Later sessions no longer change the outcome.
+        play(&store, 8000, 60.0);
+        assert_eq!(status(&store), vec![(CounterTestStatus::Confirmed, Some(8))]);
+
+        // Had it stayed slow, the suspect would be cleared.
+        let other = Store::open_in_memory().unwrap();
+        for i in 1..=4 {
+            play(&other, i * 1000, 100.0);
+        }
+        play(&other, 5000, 60.0);
+        other.add_countertest(5, Category::Autostart, "HKCU:Tool", "Tool", 5700).unwrap();
+        play(&other, 6000, 61.0);
+        let r = game_reports(&other, &AnalysisConfig::default()).unwrap();
+        assert_eq!(r[0].sessions[4].countertests[0].status, CounterTestStatus::Refuted);
+        // A normal session next to a slow one leaves it open.
+        play(&other, 7000, 100.0);
+        let r = game_reports(&other, &AnalysisConfig::default()).unwrap();
+        assert_eq!(r[0].sessions[4].countertests[0].status, CounterTestStatus::Mixed);
     }
 
     #[test]
@@ -344,10 +501,26 @@ mod tests {
         // A config reset detected during the bad session is a suspect too,
         // a system change during it is not.
         store
-            .record_change(Category::GameConfig, "steam:1", "Game: a.ini", crate::model::ChangeKind::Modified, None, Some("reset"), 5100)
+            .record_change(
+                Category::GameConfig,
+                "steam:1",
+                "Game: a.ini",
+                crate::model::ChangeKind::Modified,
+                None,
+                Some("reset"),
+                5100,
+            )
             .unwrap();
         store
-            .record_change(Category::GameConfig, "steam:2", "Other: a.ini", crate::model::ChangeKind::Modified, None, Some("x"), 5100)
+            .record_change(
+                Category::GameConfig,
+                "steam:2",
+                "Other: a.ini",
+                crate::model::ChangeKind::Modified,
+                None,
+                Some("x"),
+                5100,
+            )
             .unwrap();
         store.apply_scan(Category::GpuDriver, &driver("3"), 5200).unwrap();
         let reports = game_reports(&store, &AnalysisConfig::default()).unwrap();

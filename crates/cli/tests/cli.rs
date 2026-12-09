@@ -94,7 +94,9 @@ fn import_analyze_exclude_and_report() {
     let env = Env::new();
     for (i, hours) in [50u64, 40, 30, 20].iter().enumerate() {
         let csv = env.csv(&format!("good{i}.csv"), 4.0, 0, *hours);
-        assert!(env.ok(&["import", "--game", "steam:730", "--csv", s(&csv), "--exe", "cs2.exe"]).contains("importiert"));
+        assert!(env
+            .ok(&["import", "--game", "steam:730", "--csv", s(&csv), "--exe", "cs2.exe"])
+            .contains("importiert"));
     }
     let bad = env.csv("bad.csv", 5.6, 30, 10);
     env.ok(&["import", "--game", "steam:730", "--csv", s(&bad), "--exe", "cs2.exe"]);
@@ -120,6 +122,34 @@ fn import_analyze_exclude_and_report() {
     assert!(env.ok(&["analyze"]).contains("Kein Leistungseinbruch"));
     env.ok(&["include", "5"]);
     assert!(env.ok(&["analyze"]).contains("Einbruch in Session #5"));
+}
+
+#[test]
+fn accept_as_new_normal_and_countertest() {
+    let env = Env::new();
+    for (i, hours) in [90u64, 80, 70, 60].iter().enumerate() {
+        let csv = env.csv(&format!("good{i}.csv"), 4.0, 0, *hours);
+        env.ok(&["import", "--game", "steam:730", "--csv", s(&csv), "--exe", "cs2.exe"]);
+    }
+    for (i, hours) in [50u64, 40, 30, 20].iter().enumerate() {
+        let csv = env.csv(&format!("slow{i}.csv"), 6.0, 0, *hours);
+        env.ok(&["import", "--game", "steam:730", "--csv", s(&csv), "--exe", "cs2.exe"]);
+    }
+    let analyze = env.ok(&["analyze"]);
+    assert!(analyze.contains("Einbruch in Session #5") && analyze.contains("Einbruch in Session #8"), "{analyze}");
+    assert!(analyze.contains("blackbox accept 5"));
+
+    // No suspects were journaled, so there is nothing to counter-test.
+    assert!(env.fails(&["countertest", "5", "1"]).contains("0 Verdächtige"));
+    assert!(env.fails(&["accept", "99"]).contains("existiert nicht"));
+
+    // Accepting the first slow session makes the slower level the new normal.
+    assert!(env.ok(&["accept", "5"]).contains("neue Normalzustand"));
+    assert!(env.ok(&["analyze"]).contains("Kein Leistungseinbruch"));
+    let sessions = env.ok(&["sessions"]);
+    assert!(sessions.lines().last().unwrap().contains("normal"), "{sessions}");
+    env.ok(&["accept", "5", "--undo"]);
+    assert!(env.ok(&["analyze"]).contains("Einbruch in Session #8"));
 }
 
 #[test]
@@ -172,7 +202,9 @@ fn english_output_help_and_saved_language() {
         env.ok_raw(&["--lang", "en", "import", "--game", "steam:730", "--csv", s(&csv), "--exe", "cs2.exe"]);
     }
     let bad = env.csv("bad.csv", 5.6, 30, 10);
-    assert!(env.ok_raw(&["--lang", "en", "import", "--game", "steam:730", "--csv", s(&bad), "--exe", "cs2.exe"]).contains("imported"));
+    assert!(env
+        .ok_raw(&["--lang", "en", "import", "--game", "steam:730", "--csv", s(&bad), "--exe", "cs2.exe"])
+        .contains("imported"));
     assert!(env.ok_raw(&["--lang", "en", "sessions"]).contains("DROP"));
     let report = env.ok_raw(&["--lang", "en", "report", "5"]);
     assert!(report.starts_with("## Blackbox report:"), "{report}");

@@ -34,9 +34,7 @@ pub fn match_game<'a>(exe: &Path, games: &'a [Game]) -> Option<&'a Game> {
         .filter(|g| {
             let dir = g.install_dir.to_lowercase().replace('/', "\\");
             let dir = dir.trim_end_matches('\\');
-            !dir.is_empty()
-                && exe.starts_with(dir)
-                && exe[dir.len()..].starts_with('\\')
+            !dir.is_empty() && exe.starts_with(dir) && exe[dir.len()..].starts_with('\\')
         })
         .max_by_key(|g| g.install_dir.len())
 }
@@ -61,11 +59,153 @@ pub fn running_game_ids(games: &[Game]) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// A running PresentMon capture.
-struct Capture {
-    child: Child,
-    presentmon: PathBuf,
-    csv: PathBuf,
+/// What the foreground window belonged to at one poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Foreground {
+    /// A process of the recorded game.
+    Game,
+    /// Another program: the player is alt-tabbed.
+    Other,
+    /// Could not be determined (protected process, no window). Counted as
+    /// play time; only a positive "other program" excludes frames.
+    Unknown,
+}
+
+/// Process id of the foreground window.
+#[cfg(windows)]
+fn foreground_pid() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: both calls take no pointers except the out parameter below,
+    // which points to a live local variable.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, &mut pid);
+        (pid != 0).then_some(pid)
+    }
+}
+
+#[cfg(not(windows))]
+fn foreground_pid() -> Option<u32> {
+    None
+}
+
+/// Current value of the Windows performance counter in milliseconds: the
+/// clock PresentMon uses with `--qpc_time_ms`.
+#[cfg(windows)]
+pub fn qpc_ms() -> f64 {
+    use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+    let (mut counter, mut frequency) = (0i64, 0i64);
+    // SAFETY: both calls only write to the given live locals.
+    unsafe {
+        QueryPerformanceCounter(&mut counter);
+        QueryPerformanceFrequency(&mut frequency);
+    }
+    if frequency == 0 {
+        return 0.0;
+    }
+    counter as f64 * 1000.0 / frequency as f64
+}
+
+#[cfg(not(windows))]
+pub fn qpc_ms() -> f64 {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64() * 1000.0
+}
+
+/// Time spans that count as play time, from the foreground samples taken at
+/// each poll (`(time in ms, state)`, oldest first). A span between two polls
+/// counts unless one of its ends saw another program in the foreground; the
+/// time before the first and after the last sample counts unless that sample
+/// saw another program.
+pub fn foreground_intervals(samples: &[(f64, Foreground)]) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let mut push = |from: f64, to: f64| match out.last_mut() {
+        Some(last) if last.1 >= from => last.1 = to,
+        _ => out.push((from, to)),
+    };
+    let Some(first) = samples.first() else {
+        return vec![(f64::NEG_INFINITY, f64::INFINITY)];
+    };
+    if first.1 != Foreground::Other {
+        push(f64::NEG_INFINITY, first.0);
+    }
+    for pair in samples.windows(2) {
+        if pair[0].1 != Foreground::Other && pair[1].1 != Foreground::Other {
+            push(pair[0].0, pair[1].0);
+        }
+    }
+    let last = samples[samples.len() - 1];
+    if last.1 != Foreground::Other {
+        push(last.0, f64::INFINITY);
+    }
+    out
+}
+
+/// Keeps PresentMon from outliving Blackbox: every capture process is put
+/// into a job object that Windows closes - and whose processes it kills -
+/// when Blackbox exits for whatever reason (crash, Task Manager, update).
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::OnceLock;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    struct Job(HANDLE);
+    // SAFETY: a job handle may be used from any thread.
+    unsafe impl Send for Job {}
+    unsafe impl Sync for Job {}
+
+    fn job() -> Option<&'static Job> {
+        static JOB: OnceLock<Option<Job>> = OnceLock::new();
+        JOB.get_or_init(|| {
+            // SAFETY: plain Win32 calls; `info` lives across the call that reads it,
+            // and the handle is closed if it cannot be configured.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(Job(handle))
+            }
+        })
+        .as_ref()
+    }
+
+    /// Tie `child` to the lifetime of this process.
+    pub fn bind(child: &std::process::Child) -> bool {
+        let Some(job) = job() else { return false };
+        // SAFETY: both handles are valid for the duration of the call.
+        unsafe { AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) != 0 }
+    }
+}
+
+#[cfg(not(windows))]
+mod job {
+    pub fn bind(_child: &std::process::Child) -> bool {
+        false
+    }
 }
 
 fn presentmon_command(presentmon: &Path) -> Command {
@@ -80,26 +220,107 @@ fn presentmon_command(presentmon: &Path) -> Command {
     cmd
 }
 
+/// Ask PresentMon to end Blackbox's ETW session. A PresentMon process that
+/// writes into that session exits once it is gone.
+fn terminate_capture_session(presentmon: &Path) {
+    let _ = presentmon_command(presentmon)
+        .args(["--session_name", ETW_SESSION_NAME])
+        .arg("--terminate_existing_session")
+        .status();
+}
+
+/// Clean up after a run that ended without stopping its capture: end a
+/// leftover ETW session (and with it an orphaned PresentMon) and delete raw
+/// capture files nobody will read. Call once before monitoring starts.
+pub fn cleanup_stale_captures(presentmon: Option<&Path>, capture_dir: &Path) {
+    if let Some(pm) = presentmon.filter(|p| p.is_file()) {
+        terminate_capture_session(pm);
+    }
+    let Ok(entries) = std::fs::read_dir(capture_dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if name.starts_with("session-") && name.ends_with(".csv") {
+            match std::fs::remove_file(e.path()) {
+                Ok(()) => tracing::info!(file = %name, "stale capture file removed"),
+                Err(err) => tracing::warn!(file = %name, error = %err, "stale capture file not removed"),
+            }
+        }
+    }
+}
+
+/// A running PresentMon capture. It records only the game's executables;
+/// when the game starts another one (launcher -> game), PresentMon is
+/// restarted with the extended list and writes the next part.
+struct Capture {
+    child: Child,
+    started: Instant,
+    presentmon: PathBuf,
+    capture_dir: PathBuf,
+    session_id: i64,
+    /// CSV files written so far, oldest first; the last one is being written.
+    parts: Vec<PathBuf>,
+    names: Vec<String>,
+}
+
 impl Capture {
-    fn start(presentmon: &Path, capture_dir: &Path, session_id: i64) -> Result<Capture> {
+    fn start(presentmon: &Path, capture_dir: &Path, session_id: i64, names: &[String]) -> Result<Capture> {
         if !presentmon.is_file() {
             let path = presentmon.display();
-            return Err(Error::Capture(crate::tr!("PresentMon nicht gefunden: {path}", "PresentMon not found: {path}")));
+            return Err(Error::Capture(crate::tr!(
+                "PresentMon nicht gefunden: {path}",
+                "PresentMon not found: {path}"
+            )));
         }
         std::fs::create_dir_all(capture_dir)?;
-        let csv = capture_dir.join(format!("session-{session_id}.csv"));
-        let child = presentmon_command(presentmon)
-            .arg("--output_file")
-            .arg(&csv)
+        let csv = capture_dir.join(format!("session-{session_id}-0.csv"));
+        let child = Self::spawn(presentmon, &csv, names)?;
+        Ok(Capture {
+            child,
+            started: Instant::now(),
+            presentmon: presentmon.to_path_buf(),
+            capture_dir: capture_dir.to_path_buf(),
+            session_id,
+            parts: vec![csv],
+            names: names.to_vec(),
+        })
+    }
+
+    fn spawn(presentmon: &Path, csv: &Path, names: &[String]) -> Result<Child> {
+        if !crate::system::may_run_presentmon(presentmon) {
+            return Err(Error::Capture(
+                crate::i18n::t(
+                    "PresentMon trägt keine gültige Intel-Signatur und wird mit Administratorrechten nicht gestartet.",
+                    "PresentMon has no valid Intel signature and is not started with administrator rights.",
+                )
+                .into(),
+            ));
+        }
+        let mut cmd = presentmon_command(presentmon);
+        cmd.arg("--output_file")
+            .arg(csv)
             .args(["--session_name", ETW_SESSION_NAME])
             .arg("--stop_existing_session")
             .arg("--no_console_stats")
             // Blackbox only needs the time between presents. Not tracking GPU,
             // input and display metrics lowers PresentMon's own overhead.
             .args(["--no_track_gpu", "--no_track_input", "--no_track_display"])
-            .spawn()
-            .map_err(|e| Error::Capture(crate::tr!("PresentMon konnte nicht gestartet werden: {e}", "PresentMon could not be started: {e}")))?;
-        Ok(Capture { child, presentmon: presentmon.to_path_buf(), csv })
+            // Time stamps on the performance counter line up with the
+            // foreground samples taken by Blackbox itself.
+            .arg("--qpc_time_ms");
+        // Only the game's own frames: keeps the file small during long sessions.
+        for name in names {
+            cmd.args(["--process_name", name]);
+        }
+        let child = cmd.spawn().map_err(|e| {
+            Error::Capture(crate::tr!(
+                "PresentMon konnte nicht gestartet werden: {e}",
+                "PresentMon could not be started: {e}"
+            ))
+        })?;
+        if !job::bind(&child) {
+            tracing::warn!("PresentMon could not be tied to Blackbox's lifetime");
+        }
+        Ok(child)
     }
 
     /// Whether PresentMon is still running (it exits immediately without
@@ -108,22 +329,14 @@ impl Capture {
         matches!(self.child.try_wait(), Ok(None))
     }
 
-    /// Stop the capture and return the CSV path. PresentMon is asked to end
-    /// its ETW session so it flushes the file; it is killed only if it does
-    /// not exit by itself.
-    fn stop(mut self) -> PathBuf {
-        let csv = self.csv.clone();
-        let _ = presentmon_command(&self.presentmon)
-            .args(["--session_name", ETW_SESSION_NAME])
-            .arg("--terminate_existing_session")
-            .status();
+    /// End PresentMon and wait until it has flushed its file.
+    fn end_process(&mut self) {
+        terminate_capture_session(&self.presentmon);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => break,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
                 _ => {
                     let _ = self.child.kill();
                     let _ = self.child.wait();
@@ -131,7 +344,22 @@ impl Capture {
                 }
             }
         }
-        csv
+    }
+
+    /// Continue the capture with another list of executables.
+    fn restart(&mut self, names: &[String]) -> Result<()> {
+        self.end_process();
+        let csv = self.capture_dir.join(format!("session-{}-{}.csv", self.session_id, self.parts.len()));
+        self.child = Self::spawn(&self.presentmon, &csv, names)?;
+        self.parts.push(csv);
+        self.names = names.to_vec();
+        Ok(())
+    }
+
+    /// Stop the capture and return the CSV parts.
+    fn stop(mut self) -> Vec<PathBuf> {
+        self.end_process();
+        std::mem::take(&mut self.parts)
     }
 }
 
@@ -147,6 +375,28 @@ impl Drop for Capture {
     }
 }
 
+/// One foreground sample: performance counter time, time since the capture
+/// started (for PresentMon builds without QPC time stamps), state.
+#[derive(Debug, Clone, Copy)]
+struct ForegroundSample {
+    qpc_ms: f64,
+    since_start_ms: f64,
+    state: Foreground,
+}
+
+/// Foreground spans relative to the first frame of `captured`, or `None`
+/// when the capture's time stamps cannot be matched with the samples.
+fn foreground_for(captured: &frames::Captured, samples: &[ForegroundSample], parts: usize) -> Option<Vec<(f64, f64)>> {
+    let stamps: Vec<(f64, Foreground)> = match captured.time_base {
+        frames::TimeBase::Qpc => samples.iter().map(|s| (s.qpc_ms, s.state)).collect(),
+        // Without absolute times only a single uninterrupted capture lines up.
+        frames::TimeBase::CaptureStart if parts == 1 => samples.iter().map(|s| (s.since_start_ms, s.state)).collect(),
+        _ => return None,
+    };
+    let origin = captured.origin_ms;
+    Some(foreground_intervals(&stamps).into_iter().map(|(a, b)| (a - origin, b - origin)).collect())
+}
+
 struct Active {
     session_id: i64,
     game: Game,
@@ -155,6 +405,8 @@ struct Active {
     capture_note: Option<String>,
     missing_polls: u32,
     load: LoadTracker,
+    /// Foreground state per poll.
+    foreground: Vec<ForegroundSample>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +422,8 @@ pub struct Monitor {
     presentmon: Option<PathBuf>,
     capture_dir: PathBuf,
     min_frames: usize,
+    min_active_secs: u64,
+    foreground_only: bool,
     ignored: Vec<String>,
 }
 
@@ -186,8 +440,7 @@ impl Monitor {
         games: Vec<Game>,
         presentmon: Option<PathBuf>,
     ) -> Result<Monitor> {
-        let mut sys = System::new()
-            .map_err(|e| Error::Other(format!("process list unavailable: {e}")))?;
+        let mut sys = System::new().map_err(|e| Error::Other(format!("process list unavailable: {e}")))?;
         // sysinfo scales process CPU usage by the number of known CPUs; an
         // empty CPU list would make every process read as 0 %.
         sys.refresh_cpu_list(CpuRefreshKind::nothing());
@@ -198,6 +451,8 @@ impl Monitor {
             presentmon,
             capture_dir,
             min_frames: config.min_frames,
+            min_active_secs: config.min_active_secs,
+            foreground_only: config.foreground_only,
             ignored: config.ignored_game_ids.clone(),
         };
         monitor.set_games(games);
@@ -212,6 +467,13 @@ impl Monitor {
 
     pub fn active_game(&self) -> Option<&Game> {
         self.active.as_ref().map(|a| &a.game)
+    }
+
+    /// See `cleanup_stale_captures`; only while no session is recorded.
+    pub fn cleanup_stale_captures(&self) {
+        if self.active.is_none() {
+            cleanup_stale_captures(self.presentmon.as_deref(), &self.capture_dir);
+        }
     }
 
     /// Executables of known games that are running right now.
@@ -240,7 +502,29 @@ impl Monitor {
         let running = self.running_game_exes();
         let mut events = Vec::new();
 
+        let foreground_exe = if self.foreground_only && self.active.is_some() {
+            foreground_pid()
+                .map(|pid| self.sys.process(sysinfo::Pid::from_u32(pid)).and_then(|p| p.exe()).map(Path::to_path_buf))
+        } else {
+            None
+        };
+        let foreground_game: Option<Option<String>> = foreground_exe
+            .map(|exe| exe.and_then(|e| match_game(&e, &self.games).map(|g| g.id.clone()).or(Some(String::new()))));
+
         if let Some(active) = self.active.as_mut() {
+            if let Some(capture) = active.capture.as_ref() {
+                // None: no window; Some(None): path unknown; Some(Some("")): not a game.
+                let state = match &foreground_game {
+                    Some(Some(id)) if *id == active.game.id => Foreground::Game,
+                    Some(Some(_)) => Foreground::Other,
+                    _ => Foreground::Unknown,
+                };
+                active.foreground.push(ForegroundSample {
+                    qpc_ms: qpc_ms(),
+                    since_start_ms: capture.started.elapsed().as_secs_f64() * 1000.0,
+                    state,
+                });
+            }
             // sysinfo reports percent of one core; convert to percent of the whole CPU.
             let cpus = self.sys.cpus().len().max(1) as f64;
             let excluded: Vec<String> = active.exe_names.iter().cloned().collect();
@@ -251,22 +535,32 @@ impl Monitor {
                 .map(|p| (p.name().to_string_lossy().into_owned(), f64::from(p.cpu_usage()) / cpus))
                 .collect();
             active.load.add_sample(names_cpu.iter().map(|(n, c)| (n.as_str(), *c)), &excluded);
-            let names: Vec<&String> = running
-                .iter()
-                .filter(|(g, _)| g.id == active.game.id)
-                .map(|(_, n)| n)
-                .collect();
-            if names.is_empty() {
-                active.missing_polls += 1;
-            } else {
-                active.missing_polls = 0;
-                active.exe_names.extend(names.into_iter().cloned());
-            }
             if let Some(capture) = active.capture.as_mut() {
                 if !capture.is_alive() {
                     tracing::warn!("PresentMon exited early (administrator rights missing?)");
                     active.capture = None;
                     active.capture_note = Some(i18n::note_presentmon_exited());
+                }
+            }
+            let names: Vec<&String> = running.iter().filter(|(g, _)| g.id == active.game.id).map(|(_, n)| n).collect();
+            if names.is_empty() {
+                active.missing_polls += 1;
+            } else {
+                active.missing_polls = 0;
+                let before = active.exe_names.len();
+                active.exe_names.extend(names.into_iter().cloned());
+                // The game started another executable (launcher -> game): the
+                // capture must include it.
+                if active.exe_names.len() > before {
+                    if let Some(capture) = active.capture.as_mut() {
+                        let list: Vec<String> = active.exe_names.iter().cloned().collect();
+                        tracing::info!(executables = ?list, "capture extended to a new executable");
+                        if let Err(e) = capture.restart(&list) {
+                            tracing::warn!(error = %e, "capture could not be restarted");
+                            active.capture = None;
+                            active.capture_note = Some(i18n::note_capture_failed(&e.to_string()));
+                        }
+                    }
                 }
             }
             if active.missing_polls >= GRACE_POLLS {
@@ -275,8 +569,11 @@ impl Monitor {
         }
 
         if self.active.is_none() {
-            if let Some((game, exe)) = running.into_iter().next() {
-                events.push(self.begin_session(store, game, exe, now)?);
+            if let Some(game) = running.first().map(|(g, _)| g.clone()) {
+                // All executables of that game running right now.
+                let exes: BTreeSet<String> =
+                    running.into_iter().filter(|(g, _)| g.id == game.id).map(|(_, exe)| exe).collect();
+                events.push(self.begin_session(store, game, exes, now)?);
             }
         }
         Ok(events)
@@ -286,14 +583,15 @@ impl Monitor {
         &mut self,
         store: &Store,
         game: Game,
-        exe: String,
+        exe_names: BTreeSet<String>,
         now: Timestamp,
     ) -> Result<MonitorEvent> {
         let session_id = store.start_session(&game.id, &game.name, now)?;
+        let names: Vec<String> = exe_names.iter().cloned().collect();
         let (capture, capture_note) = match &self.presentmon {
             None => (None, Some(i18n::note_no_presentmon())),
             Some(path) if !path.is_file() => (None, Some(i18n::note_no_presentmon())),
-            Some(path) => match Capture::start(path, &self.capture_dir, session_id) {
+            Some(path) => match Capture::start(path, &self.capture_dir, session_id, &names) {
                 Ok(c) => (Some(c), None),
                 Err(e) => {
                     tracing::warn!(error = %e, "frame capture unavailable");
@@ -306,19 +604,16 @@ impl Monitor {
             },
         };
         tracing::info!(game = %game.name, session_id, capturing = capture.is_some(), "session started");
-        let event = MonitorEvent::SessionStarted {
-            session_id,
-            game: game.clone(),
-            capturing: capture.is_some(),
-        };
+        let event = MonitorEvent::SessionStarted { session_id, game: game.clone(), capturing: capture.is_some() };
         self.active = Some(Active {
             session_id,
             game,
-            exe_names: BTreeSet::from([exe]),
+            exe_names,
             capture,
             capture_note,
             missing_polls: 0,
             load: LoadTracker::default(),
+            foreground: Vec::new(),
         });
         Ok(event)
     }
@@ -329,16 +624,40 @@ impl Monitor {
         let mut metrics = None;
 
         if let Some(capture) = active.capture {
-            let csv = capture.stop();
+            let parts = capture.stop();
             let exe_names: Vec<String> = active.exe_names.iter().cloned().collect();
-            match std::fs::File::open(&csv)
-                .map_err(Error::from)
-                .and_then(|f| frames::read_presentmon_csv(f, &exe_names))
-            {
-                Ok(ft) => {
-                    metrics = frames::metrics_from_frametimes(&ft, self.min_frames);
-                    if metrics.is_none() {
-                        note = Some(i18n::note_too_few_frames(ft.len(), self.min_frames));
+            // A part PresentMon never created (e.g. a failed restart) is skipped.
+            let files: Vec<std::fs::File> = parts.iter().filter_map(|p| std::fs::File::open(p).ok()).collect();
+            let read = if files.is_empty() {
+                Err(Error::Capture(crate::tr!(
+                    "PresentMon hat keine Aufnahme geschrieben",
+                    "PresentMon wrote no capture"
+                )))
+            } else {
+                frames::read_presentmon_parts(files, &exe_names)
+            };
+            match read {
+                Ok(captured) => {
+                    let intervals = if self.foreground_only {
+                        let iv = foreground_for(&captured, &active.foreground, parts.len());
+                        if iv.is_none() {
+                            tracing::warn!(time_base = ?captured.time_base, "capture has no usable time stamps; foreground filter skipped");
+                        }
+                        iv
+                    } else {
+                        None
+                    };
+                    match frames::session_metrics(
+                        &captured.frames,
+                        intervals.as_deref(),
+                        self.min_frames,
+                        self.min_active_secs as f64,
+                    ) {
+                        Ok(m) => metrics = Some(m),
+                        Err(little) if little.frames < self.min_frames => {
+                            note = Some(i18n::note_too_few_frames(little.frames, self.min_frames));
+                        }
+                        Err(little) => note = Some(i18n::note_too_short(little.active_secs, self.min_active_secs)),
                     }
                 }
                 Err(e) => {
@@ -347,7 +666,9 @@ impl Monitor {
                 }
             }
             // Raw captures can be hundreds of MB; only the metrics are kept.
-            let _ = std::fs::remove_file(&csv);
+            for part in &parts {
+                let _ = std::fs::remove_file(part);
+            }
         }
 
         store.finish_session(active.session_id, now, metrics.as_ref(), note.as_deref())?;
@@ -356,11 +677,7 @@ impl Monitor {
             store.save_session_load(active.session_id, active.load.samples(), &active.load.finish())?;
         }
         tracing::info!(game = %active.game.name, session_id = active.session_id, has_metrics = metrics.is_some(), "session ended");
-        Ok(MonitorEvent::SessionEnded {
-            session_id: active.session_id,
-            game: active.game,
-            metrics,
-        })
+        Ok(MonitorEvent::SessionEnded { session_id: active.session_id, game: active.game, metrics })
     }
 
     /// End a running session immediately (application shutdown).
@@ -377,20 +694,13 @@ mod tests {
     use super::*;
 
     fn game(id: &str, dir: &str) -> Game {
-        Game {
-            id: id.into(),
-            name: id.into(),
-            install_dir: dir.into(),
-            build_id: "1".into(),
-        }
+        Game { id: id.into(), name: id.into(), install_dir: dir.into(), build_id: "1".into() }
     }
 
     #[test]
     fn matches_by_install_dir_case_insensitively() {
-        let games = vec![
-            game("a", r"D:\Steam\steamapps\common\Valheim"),
-            game("b", r"D:\Steam\steamapps\common\Valheim Plus"),
-        ];
+        let games =
+            vec![game("a", r"D:\Steam\steamapps\common\Valheim"), game("b", r"D:\Steam\steamapps\common\Valheim Plus")];
         let hit = |p: &str| match_game(Path::new(p), &games).map(|g| g.id.as_str());
         assert_eq!(hit(r"d:\steam\steamapps\common\valheim\valheim.exe"), Some("a"));
         assert_eq!(hit(r"D:\Steam\steamapps\common\Valheim Plus\bin\game.exe"), Some("b"));
@@ -398,6 +708,20 @@ mod tests {
         // A sibling directory sharing the prefix must not match.
         assert_eq!(hit(r"D:\Steam\steamapps\common\ValheimTools\x.exe"), None);
         assert_eq!(hit(r"C:\Windows\explorer.exe"), None);
+    }
+
+    #[test]
+    fn foreground_samples_become_play_time_spans() {
+        use Foreground::{Game, Other, Unknown};
+        let (lo, hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        // No samples: everything counts.
+        assert_eq!(foreground_intervals(&[]), vec![(lo, hi)]);
+        // Playing, alt-tabbed between 10 s and 20 s, playing again.
+        let samples = [(5_000.0, Game), (10_000.0, Other), (15_000.0, Other), (20_000.0, Game), (25_000.0, Unknown)];
+        assert_eq!(foreground_intervals(&samples), vec![(lo, 5_000.0), (20_000.0, hi)]);
+        // Started in the background (launcher in front).
+        let samples = [(5_000.0, Other), (10_000.0, Game), (15_000.0, Game), (20_000.0, Other)];
+        assert_eq!(foreground_intervals(&samples), vec![(10_000.0, 15_000.0)]);
     }
 
     #[test]
@@ -422,10 +746,7 @@ mod tests {
         let me = game("test:self", &dir);
         let ignored = game("test:ignored", &dir);
         let store = Store::open_in_memory().unwrap();
-        let cfg = Config {
-            ignored_game_ids: vec!["test:ignored".into()],
-            ..Config::default()
-        };
+        let cfg = Config { ignored_game_ids: vec!["test:ignored".into()], ..Config::default() };
         let tmp = tempfile::tempdir().unwrap();
 
         // An ignored entry alone never opens a session. No PresentMon here,
@@ -454,13 +775,134 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].duration_secs(), Some(20));
         assert_eq!(sessions[0].capture_note.as_deref(), Some("note:no_presentmon"));
-        assert_eq!(i18n::with_lang(i18n::Lang::De, || i18n::capture_note("note:no_presentmon")), "Kein PresentMon gefunden");
+        assert_eq!(
+            i18n::with_lang(i18n::Lang::De, || i18n::capture_note("note:no_presentmon")),
+            "Kein PresentMon gefunden"
+        );
     }
 
     #[test]
     fn missing_presentmon_is_reported_not_fatal() {
         let dir = tempfile::tempdir().unwrap();
-        let err = Capture::start(&dir.path().join("nope.exe"), dir.path(), 1).err().unwrap();
+        let err = Capture::start(&dir.path().join("nope.exe"), dir.path(), 1, &[]).err().unwrap();
         assert!(err.to_string().contains("PresentMon"));
+    }
+
+    fn sample(qpc_ms: f64, since_start_ms: f64, state: Foreground) -> ForegroundSample {
+        ForegroundSample { qpc_ms, since_start_ms, state }
+    }
+
+    #[test]
+    fn foreground_spans_follow_the_capture_clock() {
+        use Foreground::{Game, Other};
+        let samples = [sample(10_005_000.0, 5_000.0, Game), sample(10_010_000.0, 10_000.0, Other)];
+        let captured = |time_base, origin_ms| frames::Captured { frames: Vec::new(), origin_ms, time_base };
+
+        // QPC: the first frame came at 10 002 000 ms; spans are relative to it.
+        let iv = foreground_for(&captured(frames::TimeBase::Qpc, 10_002_000.0), &samples, 3).unwrap();
+        assert_eq!(iv, vec![(f64::NEG_INFINITY, 3_000.0)]);
+        // Capture-relative times work for a single part only.
+        let iv = foreground_for(&captured(frames::TimeBase::CaptureStart, 1_000.0), &samples, 1).unwrap();
+        assert_eq!(iv, vec![(f64::NEG_INFINITY, 4_000.0)]);
+        assert!(foreground_for(&captured(frames::TimeBase::CaptureStart, 1_000.0), &samples, 2).is_none());
+        assert!(foreground_for(&captured(frames::TimeBase::Synthetic, 0.0), &samples, 1).is_none());
+    }
+
+    /// Helper run as a separate process by `capture_processes_die_with_blackbox`:
+    /// starts a long-running child, ties it to the job (unless told not to)
+    /// and exits abruptly.
+    #[cfg(windows)]
+    #[test]
+    fn job_probe_child() {
+        let Some(mode) = std::env::var_os("BLACKBOX_JOB_PROBE") else { return };
+        let child = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep 60"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        if mode != "nobind" {
+            assert!(job::bind(&child), "job binding failed");
+        }
+        let report = std::env::var_os("BLACKBOX_JOB_PROBE_FILE").expect("report file");
+        std::fs::write(report, child.id().to_string()).unwrap();
+        std::process::exit(0); // no destructors: like a crash or Task Manager
+    }
+
+    /// Runs the probe and returns the child it left behind.
+    #[cfg(windows)]
+    fn run_probe(mode: &str) -> sysinfo::Pid {
+        // The PID travels through a file: a pipe would be inherited by the
+        // grandchild and keep this call waiting for it.
+        let dir = tempfile::tempdir().unwrap();
+        let report = dir.path().join("pid.txt");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "monitor::tests::job_probe_child", "--test-threads=1"])
+            .env("BLACKBOX_JOB_PROBE", mode)
+            .env("BLACKBOX_JOB_PROBE_FILE", &report)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "probe failed: {status}");
+        let pid: u32 =
+            std::fs::read_to_string(&report).expect("probe did not report its child").trim().parse().unwrap();
+        sysinfo::Pid::from_u32(pid)
+    }
+
+    #[cfg(windows)]
+    fn alive_after(pid: sysinfo::Pid, wait: Duration) -> bool {
+        let mut sys = System::new().unwrap();
+        let deadline = Instant::now() + wait;
+        loop {
+            sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+            if sys.process(pid).is_none() {
+                return false;
+            }
+            if Instant::now() > deadline {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn capture_processes_die_with_blackbox() {
+        // Control: without the job the child survives its parent ...
+        let orphan = run_probe("nobind");
+        let survived = alive_after(orphan, Duration::from_secs(1));
+        let mut sys = System::new().unwrap();
+        sys.refresh_processes(ProcessesToUpdate::Some(&[orphan]), true);
+        if let Some(p) = sys.process(orphan) {
+            p.kill();
+        }
+        assert!(survived, "control failed: the unbound child ended by itself");
+        // ... with the job Windows ends it together with the parent.
+        let bound = run_probe("bind");
+        assert!(!alive_after(bound, Duration::from_secs(10)), "child outlived its parent");
+    }
+
+    #[test]
+    fn qpc_clock_advances_in_milliseconds() {
+        let a = qpc_ms();
+        std::thread::sleep(Duration::from_millis(30));
+        let b = qpc_ms();
+        assert!(a > 0.0 && b - a >= 25.0 && b - a < 1_000.0, "{a} -> {b}");
+    }
+
+    #[test]
+    fn stale_capture_files_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("session-7-0.csv"), "x").unwrap();
+        std::fs::write(dir.path().join("session-8.csv"), "x").unwrap();
+        std::fs::write(dir.path().join("fake.cfg"), "x").unwrap();
+        cleanup_stale_captures(None, dir.path());
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("fake.cfg")]);
+        // A missing folder is fine.
+        cleanup_stale_captures(None, &dir.path().join("missing"));
     }
 }

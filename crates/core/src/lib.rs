@@ -10,6 +10,7 @@ pub mod collectors;
 pub mod config;
 pub mod error;
 pub mod frames;
+pub mod hardware;
 pub mod i18n;
 pub mod launchers;
 pub mod load;

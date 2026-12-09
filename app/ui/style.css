@@ -190,3 +190,11 @@ tr.excluded td { opacity: 0.55; }
 td.load { color: var(--muted); font-size: 12.5px; max-width: 220px; }
 select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 7px 10px; font: inherit; min-width: 260px; }
 select:focus { outline: none; border-color: var(--accent); }
+.countertest { grid-column: 2; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.countertest .tag { font-size: 12.5px; padding: 3px 9px; }
+.btn.tag-good { color: var(--good); border-color: #23513d; margin-right: 6px; }
+
+#toast { position: fixed; right: 16px; bottom: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 50; max-width: min(420px, calc(100vw - 32px)); }
+.toast { background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; font-size: 13px; box-shadow: 0 6px 24px rgb(0 0 0 / 0.35); }
+.toast.bad { color: var(--bad); border-color: #5f2a24; }
+.toast.good { color: var(--good); border-color: #23513d; }
