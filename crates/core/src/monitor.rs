@@ -39,7 +39,27 @@ pub fn match_game<'a>(exe: &Path, games: &'a [Game]) -> Option<&'a Game> {
         .max_by_key(|g| g.install_dir.len())
 }
 
-/// Ids of the given games that have a process running right now.
+/// Programs that live in game folders but render no frames of the game:
+/// crash reporters and anti-cheat launchers or services. They neither start
+/// nor keep a session alive and are left out of the capture, so their coming
+/// and going does not restart PresentMon.
+pub fn is_helper_exe(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "crashpad_handler.exe",
+        "crashreportclient.exe",
+        "unitycrashhandler32.exe",
+        "unitycrashhandler64.exe",
+        "start_protected_game.exe",
+    ];
+    let n = name.to_ascii_lowercase();
+    EXACT.contains(&n.as_str())
+        || n.ends_with("_be.exe")
+        || n.starts_with("beservice")
+        || n.starts_with("easyanticheat")
+}
+
+/// Ids of the given games that have a process running right now. Helper
+/// programs count too: a lingering crash reporter may still hold files.
 pub fn running_game_ids(games: &[Game]) -> Result<Vec<String>> {
     let mut sys = System::new().map_err(|e| Error::Other(format!("process list unavailable: {e}")))?;
     sys.refresh_processes_specifics(
@@ -239,7 +259,7 @@ pub fn cleanup_stale_captures(presentmon: Option<&Path>, capture_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(capture_dir) else { return };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_lowercase();
-        if name.starts_with("session-") && name.ends_with(".csv") {
+        if name.starts_with("session-") && (name.ends_with(".csv") || name.ends_with(".fg")) {
             match std::fs::remove_file(e.path()) {
                 Ok(()) => tracing::info!(file = %name, "stale capture file removed"),
                 Err(err) => tracing::warn!(file = %name, error = %err, "stale capture file not removed"),
@@ -384,6 +404,63 @@ struct ForegroundSample {
     state: Foreground,
 }
 
+/// Foreground samples of a session are also appended to this file, so a
+/// capture that Blackbox could not finish (killed, PC shut down) can still be
+/// evaluated with its foreground filter on the next start.
+fn foreground_file(capture_dir: &Path, session_id: i64) -> PathBuf {
+    capture_dir.join(format!("session-{session_id}.fg"))
+}
+
+fn append_foreground(path: &Path, s: &ForegroundSample) {
+    use std::io::Write;
+    let state = match s.state {
+        Foreground::Game => 'g',
+        Foreground::Other => 'o',
+        Foreground::Unknown => 'u',
+    };
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{} {} {state}", s.qpc_ms, s.since_start_ms));
+    if let Err(e) = written {
+        tracing::debug!(error = %e, "foreground sample not saved");
+    }
+}
+
+fn read_foreground(path: &Path) -> Vec<ForegroundSample> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let qpc_ms = it.next()?.parse().ok()?;
+            let since_start_ms = it.next()?.parse().ok()?;
+            let state = match it.next()? {
+                "g" => Foreground::Game,
+                "o" => Foreground::Other,
+                _ => Foreground::Unknown,
+            };
+            Some(ForegroundSample { qpc_ms, since_start_ms, state })
+        })
+        .collect()
+}
+
+/// CSV parts `session-<id>-<n>.csv` left in `capture_dir`, in order.
+fn capture_parts(capture_dir: &Path, session_id: i64) -> Vec<PathBuf> {
+    let prefix = format!("session-{session_id}-");
+    let Ok(entries) = std::fs::read_dir(capture_dir) else { return Vec::new() };
+    let mut parts: Vec<(u32, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let n = name.strip_prefix(&prefix)?.strip_suffix(".csv")?.parse().ok()?;
+            Some((n, e.path()))
+        })
+        .collect();
+    parts.sort();
+    parts.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Foreground spans relative to the first frame of `captured`, or `None`
 /// when the capture's time stamps cannot be matched with the samples.
 fn foreground_for(captured: &frames::Captured, samples: &[ForegroundSample], parts: usize) -> Option<Vec<(f64, f64)>> {
@@ -489,8 +566,10 @@ impl Monitor {
         for process in self.sys.processes().values() {
             let Some(exe) = process.exe() else { continue };
             if let Some(game) = match_game(exe, &self.games) {
-                if let Some(name) = exe.file_name() {
-                    found.push((game.clone(), name.to_string_lossy().into_owned()));
+                if let Some(name) = exe.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    if !is_helper_exe(&name) {
+                        found.push((game.clone(), name));
+                    }
                 }
             }
         }
@@ -519,11 +598,13 @@ impl Monitor {
                     Some(Some(_)) => Foreground::Other,
                     _ => Foreground::Unknown,
                 };
-                active.foreground.push(ForegroundSample {
+                let sample = ForegroundSample {
                     qpc_ms: qpc_ms(),
                     since_start_ms: capture.started.elapsed().as_secs_f64() * 1000.0,
                     state,
-                });
+                };
+                append_foreground(&foreground_file(&self.capture_dir, active.session_id), &sample);
+                active.foreground.push(sample);
             }
             // sysinfo reports percent of one core; convert to percent of the whole CPU.
             let cpus = self.sys.cpus().len().max(1) as f64;
@@ -626,50 +707,16 @@ impl Monitor {
         if let Some(capture) = active.capture {
             let parts = capture.stop();
             let exe_names: Vec<String> = active.exe_names.iter().cloned().collect();
-            // A part PresentMon never created (e.g. a failed restart) is skipped.
-            let files: Vec<std::fs::File> = parts.iter().filter_map(|p| std::fs::File::open(p).ok()).collect();
-            let read = if files.is_empty() {
-                Err(Error::Capture(crate::tr!(
-                    "PresentMon hat keine Aufnahme geschrieben",
-                    "PresentMon wrote no capture"
-                )))
-            } else {
-                frames::read_presentmon_parts(files, &exe_names)
-            };
-            match read {
-                Ok(captured) => {
-                    let intervals = if self.foreground_only {
-                        let iv = foreground_for(&captured, &active.foreground, parts.len());
-                        if iv.is_none() {
-                            tracing::warn!(time_base = ?captured.time_base, "capture has no usable time stamps; foreground filter skipped");
-                        }
-                        iv
-                    } else {
-                        None
-                    };
-                    match frames::session_metrics(
-                        &captured.frames,
-                        intervals.as_deref(),
-                        self.min_frames,
-                        self.min_active_secs as f64,
-                    ) {
-                        Ok(m) => metrics = Some(m),
-                        Err(little) if little.frames < self.min_frames => {
-                            note = Some(i18n::note_too_few_frames(little.frames, self.min_frames));
-                        }
-                        Err(little) => note = Some(i18n::note_too_short(little.active_secs, self.min_active_secs)),
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "capture file unusable");
-                    note = Some(i18n::note_unreadable(&e.to_string()));
-                }
+            match self.evaluate(&parts, &exe_names, &active.foreground) {
+                Ok(m) => metrics = Some(m),
+                Err(n) => note = Some(n),
             }
             // Raw captures can be hundreds of MB; only the metrics are kept.
             for part in &parts {
                 let _ = std::fs::remove_file(part);
             }
         }
+        let _ = std::fs::remove_file(foreground_file(&self.capture_dir, active.session_id));
 
         store.finish_session(active.session_id, now, metrics.as_ref(), note.as_deref())?;
         // Two samples are the minimum for a CPU share; shorter sessions say nothing.
@@ -678,6 +725,88 @@ impl Monitor {
         }
         tracing::info!(game = %active.game.name, session_id = active.session_id, has_metrics = metrics.is_some(), "session ended");
         Ok(MonitorEvent::SessionEnded { session_id: active.session_id, game: active.game, metrics })
+    }
+
+    /// Figures of a capture, or the session note that explains why there are
+    /// none. `exe_names` empty = every application in the files (a capture
+    /// that was already limited to the game's executables).
+    fn evaluate(
+        &self,
+        parts: &[PathBuf],
+        exe_names: &[String],
+        foreground: &[ForegroundSample],
+    ) -> std::result::Result<SessionMetrics, String> {
+        // A part PresentMon never created (e.g. a failed restart) is skipped.
+        let files: Vec<std::fs::File> = parts.iter().filter_map(|p| std::fs::File::open(p).ok()).collect();
+        let read = if files.is_empty() {
+            Err(Error::Capture(crate::tr!("PresentMon hat keine Aufnahme geschrieben", "PresentMon wrote no capture")))
+        } else {
+            frames::read_presentmon_parts(files, exe_names)
+        };
+        let captured = read.map_err(|e| {
+            tracing::warn!(error = %e, "capture file unusable");
+            i18n::note_unreadable(&e.to_string())
+        })?;
+        let intervals = if self.foreground_only {
+            let iv = foreground_for(&captured, foreground, parts.len());
+            if iv.is_none() {
+                tracing::warn!(time_base = ?captured.time_base, "capture has no usable time stamps; foreground filter skipped");
+            }
+            iv
+        } else {
+            None
+        };
+        frames::session_metrics(&captured.frames, intervals.as_deref(), self.min_frames, self.min_active_secs as f64)
+            .map_err(|little| {
+                if little.frames < self.min_frames {
+                    i18n::note_too_few_frames(little.frames, self.min_frames)
+                } else {
+                    i18n::note_too_short(little.active_secs, self.min_active_secs)
+                }
+            })
+    }
+
+    /// Finish sessions a previous run could not end (Blackbox was killed or
+    /// the PC shut down while a game ran) from the capture files they left
+    /// behind. Call once at start, before `close_dangling_sessions` and
+    /// `cleanup_stale_captures`. Returns how many sessions got figures.
+    pub fn recover_interrupted(&self, store: &Store) -> Result<usize> {
+        if self.active.is_some() {
+            return Ok(0);
+        }
+        let mut recovered = 0;
+        for (session_id, started_at) in store.dangling_sessions()? {
+            let parts = capture_parts(&self.capture_dir, session_id);
+            if parts.is_empty() {
+                continue;
+            }
+            // The session ended when PresentMon last wrote; without a time
+            // stamp the start is used, like for any interrupted session.
+            let ended_at = parts
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+                .max()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(started_at, |d| (d.as_secs() as Timestamp).max(started_at));
+            let fg_path = foreground_file(&self.capture_dir, session_id);
+            let foreground = read_foreground(&fg_path);
+            let (metrics, note) = match self.evaluate(&parts, &[], &foreground) {
+                Ok(m) => (Some(m), i18n::note_recovered()),
+                Err(note) => (None, note),
+            };
+            store.finish_session(session_id, ended_at, metrics.as_ref(), Some(&note))?;
+            tracing::info!(
+                session_id,
+                has_metrics = metrics.is_some(),
+                "interrupted session recovered from its capture"
+            );
+            recovered += usize::from(metrics.is_some());
+            for part in &parts {
+                let _ = std::fs::remove_file(part);
+            }
+            let _ = std::fs::remove_file(fg_path);
+        }
+        Ok(recovered)
     }
 
     /// End a running session immediately (application shutdown).
@@ -894,9 +1023,69 @@ mod tests {
     }
 
     #[test]
+    fn helper_programs_are_no_game_processes() {
+        for helper in ["crashpad_handler.exe", "ArkAscended_BE.exe", "BEService_x64.exe", "EasyAntiCheat_EOS.exe"] {
+            assert!(is_helper_exe(helper), "{helper}");
+        }
+        for game in ["ArkAscended.exe", "cs2.exe", "Beat Saber.exe", "eldenring.exe"] {
+            assert!(!is_helper_exe(game), "{game}");
+        }
+    }
+
+    /// A capture part in the PresentMon 2.6 QPC layout: `n` frames of `ft` ms
+    /// from `start` on the performance counter clock.
+    fn write_part(path: &Path, app: &str, start: f64, n: usize, ft: f64) {
+        let mut csv = String::from("\u{feff}Application,MsBetweenPresents,CPUStartQPCTimeInMs\n");
+        for i in 0..n {
+            csv.push_str(&format!("{app},{ft},{}\n", start + i as f64 * ft));
+        }
+        std::fs::write(path, csv).unwrap();
+    }
+
+    #[test]
+    fn interrupted_sessions_are_evaluated_from_their_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let store = Store::open_in_memory().unwrap();
+        let cfg = Config { min_frames: 100, min_active_secs: 1, ..Config::default() };
+        let m = Monitor::with_presentmon(&cfg, dir.to_path_buf(), Vec::new(), None).unwrap();
+
+        // Session 1 was killed mid-game: two parts and its foreground samples.
+        // From 20 s on the player was alt-tabbed; those 8 ms frames must not count.
+        let killed = store.start_session("steam:1", "Game", 1000).unwrap();
+        write_part(&dir.join(format!("session-{killed}-0.csv")), "game.exe", 10_000.0, 2500, 4.0);
+        write_part(&dir.join(format!("session-{killed}-1.csv")), "game.exe", 20_000.0, 1000, 8.0);
+        for (qpc, state) in [
+            (10_000.0, Foreground::Game),
+            (15_000.0, Foreground::Game),
+            (20_000.0, Foreground::Other),
+            (28_000.0, Foreground::Other),
+        ] {
+            append_foreground(
+                &foreground_file(dir, killed),
+                &ForegroundSample { qpc_ms: qpc, since_start_ms: qpc - 10_000.0, state },
+            );
+        }
+        // Session 2 left nothing to evaluate.
+        let empty = store.start_session("steam:2", "Other", 2000).unwrap();
+
+        assert_eq!(m.recover_interrupted(&store).unwrap(), 1);
+        let sessions = store.sessions(None).unwrap();
+        let s = sessions.iter().find(|s| s.id == killed).unwrap();
+        let metrics = s.metrics.as_ref().expect("figures from the capture");
+        assert!((metrics.avg_fps - 250.0).abs() < 1.0, "alt-tab frames excluded: {}", metrics.avg_fps);
+        assert_eq!(s.capture_note.as_deref(), Some("note:recovered"));
+        assert!(s.ended_at.unwrap() >= 1000);
+        // Raw files are gone; the other session is left for close_dangling_sessions.
+        assert!(capture_parts(dir, killed).is_empty() && !foreground_file(dir, killed).exists());
+        assert_eq!(store.dangling_sessions().unwrap(), vec![(empty, 2000)]);
+    }
+
+    #[test]
     fn stale_capture_files_are_removed() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("session-7-0.csv"), "x").unwrap();
+        std::fs::write(dir.path().join("session-7.fg"), "x").unwrap();
         std::fs::write(dir.path().join("session-8.csv"), "x").unwrap();
         std::fs::write(dir.path().join("fake.cfg"), "x").unwrap();
         cleanup_stale_captures(None, dir.path());

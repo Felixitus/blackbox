@@ -358,6 +358,13 @@ impl Store {
         Ok(())
     }
 
+    /// `(id, started_at)` of sessions that were never finished.
+    pub fn dangling_sessions(&self) -> Result<Vec<(i64, Timestamp)>> {
+        let mut stmt = self.conn.prepare("SELECT id, started_at FROM sessions WHERE ended_at IS NULL ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Sessions that were never finished (e.g. the watcher was killed).
     /// They are closed with `ended_at = started_at` so they never count as data.
     pub fn close_dangling_sessions(&self) -> Result<usize> {

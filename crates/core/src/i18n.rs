@@ -322,6 +322,9 @@ pub fn note_imported() -> String {
 pub fn note_interrupted() -> String {
     "note:interrupted".into()
 }
+pub fn note_recovered() -> String {
+    "note:recovered".into()
+}
 
 pub fn capture_note(raw: &str) -> String {
     let Some(code) = raw.strip_prefix("note:") else { return raw.to_string() };
@@ -357,6 +360,11 @@ pub fn capture_note(raw: &str) -> String {
         }
         "imported" => t("Importiert", "Imported").into(),
         "interrupted" => t("Aufzeichnung wurde unterbrochen", "Recording was interrupted").into(),
+        "recovered" => t(
+            "Blackbox wurde während der Session beendet; Werte beim nächsten Start aus der Aufnahme ermittelt",
+            "Blackbox was closed during the session; figures computed from the capture on the next start",
+        )
+        .into(),
         _ => raw.to_string(),
     }
 }

@@ -56,6 +56,9 @@ struct Shared {
     /// Serialises load-change-save of the configuration: the commands run
     /// on worker threads and may otherwise overwrite each other's change.
     config_lock: Mutex<()>,
+    /// Last dashboard error that was logged: a failure repeats on every
+    /// refresh and is logged once, not every minute.
+    dashboard_error: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -104,9 +107,29 @@ struct Dashboard {
     min_active_secs: u64,
     /// The configuration file could not be read; defaults are in use.
     config_error: Option<String>,
+    /// The vault could not be read; everything else is shown anyway.
+    vault_error: Option<String>,
 }
 
-fn build_dashboard(shared: &Shared) -> blackbox_core::Result<Dashboard> {
+/// An error the user can act on. Database damage gets an explanation instead
+/// of SQLite's own message.
+fn explain(e: &blackbox_core::Error, file: &std::path::Path) -> String {
+    if !e.is_damaged_database() {
+        return e.to_string();
+    }
+    let file = file.display();
+    tr!(
+        "Die Datenbank {file} ist beschädigt ({e}). Blackbox zeichnet weiter auf, kann sie aber nicht anzeigen. Bitte Blackbox beenden, den Ordner sichern und den Fehler mit den Logs melden.",
+        "The database {file} is damaged ({e}). Blackbox keeps recording but cannot show it. Please quit Blackbox, back up the folder and report the error with the logs."
+    )
+}
+
+fn build_dashboard(shared: &Shared) -> Result<Dashboard, String> {
+    let db = &shared.paths.database;
+    build_from_store(shared).map_err(|e| explain(&e, db))
+}
+
+fn build_from_store(shared: &Shared) -> blackbox_core::Result<Dashboard> {
     let store = shared.store()?;
     // A damaged settings file must not lock the user out of the window:
     // show the defaults and offer a reset.
@@ -128,12 +151,22 @@ fn build_dashboard(shared: &Shared) -> blackbox_core::Result<Dashboard> {
             }
         }
     }
+    let vault_db = shared.paths.vault_dir.join("vault.db");
+    let (vault, vault_error) = if config.vault_enabled {
+        match Vault::open(&shared.paths.vault_dir).and_then(|v| v.overview()) {
+            Ok(v) => (v, None),
+            Err(e) => (Vec::new(), Some(explain(&e, &vault_db))),
+        }
+    } else {
+        (Vec::new(), None)
+    };
     let lang = i18n::lang();
     Ok(Dashboard {
         games,
         changes: changes.iter().map(i18n::display_change).collect(),
         state: store.current_state()?.iter().map(i18n::display_fact).collect(),
-        vault: if config.vault_enabled { Vault::open(&shared.paths.vault_dir)?.overview()? } else { Vec::new() },
+        vault,
+        vault_error,
         vault_enabled: config.vault_enabled,
         status: shared.status.lock().unwrap().clone(),
         presentmon_ok: config.resolve_presentmon().is_some(),
@@ -187,10 +220,20 @@ fn set_language(app: AppHandle, shared: State<'_, Arc<Shared>>, language: String
 
 #[tauri::command(async)]
 fn dashboard(shared: State<'_, Arc<Shared>>) -> Result<Dashboard, String> {
-    build_dashboard(&shared).map_err(|e| {
-        tracing::error!(error = %e, "dashboard failed");
-        e.to_string()
-    })
+    let result = build_dashboard(&shared);
+    let problem = match &result {
+        Ok(d) => d.vault_error.clone(),
+        Err(e) => Some(e.clone()),
+    };
+    let mut last = shared.dashboard_error.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != problem {
+        match &problem {
+            Some(e) => tracing::error!(error = %e, "dashboard failed"),
+            None => tracing::info!("dashboard works again"),
+        }
+        *last = problem;
+    }
+    result
 }
 
 #[tauri::command(async)]
@@ -693,6 +736,8 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+    // The hidden window skipped its refreshes; let it catch up now.
+    let _ = app.emit(UPDATED_EVENT, ());
 }
 
 fn init_logging(paths: &Paths) -> Option<tracing_appender::non_blocking::WorkerGuard> {
@@ -750,6 +795,7 @@ fn main() {
         capture_rights: system::capture_rights(),
         tray_items: Mutex::new(Vec::new()),
         config_lock: Mutex::new(()),
+        dashboard_error: Mutex::new(None),
     });
 
     let app = tauri::Builder::default()

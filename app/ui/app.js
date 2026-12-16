@@ -512,6 +512,12 @@ function vaultOverview() {
       tr("Loadout Vault ist in der Konfiguration deaktiviert (vault_enabled).", "Loadout Vault is disabled in the configuration (vault_enabled)."))));
     return out;
   }
+  if (data.vault_error) {
+    out.push(h("div", { class: "card alert" },
+      h("h3", {}, tr("Loadout Vault konnte nicht gelesen werden", "Loadout Vault could not be read")),
+      h("p", { class: "note" }, data.vault_error)));
+    return out;
+  }
   if (!data.vault.length) {
     out.push(h("div", { class: "card" }, h("p", { class: "note" },
       tr("Noch keine Einstellungsdateien gefunden. Erkannt werden Unreal-Engine-Spiele, Source-2-Spiele (CS2, Dota 2, Deadlock) und einige bekannte Titel. ",
@@ -1060,13 +1066,25 @@ for (const btn of document.querySelectorAll(".nav-item[data-view]")) {
 
 // While the window is hidden in the tray (usually while playing) nothing is
 // rebuilt; it catches up as soon as it is shown again.
+// WebView2 keeps reporting a window hidden to the tray as "visible", so the
+// window itself is asked.
+const windowHidden = async () => {
+  if (document.visibilityState === "hidden") return true;
+  try {
+    const win = window.__TAURI__?.window?.getCurrentWindow?.();
+    if (win) return !(await win.isVisible()) || (await win.isMinimized());
+  } catch { /* preview without Tauri */ }
+  return false;
+};
 let stale = false;
-const refreshIfVisible = () => {
-  if (document.visibilityState === "hidden") { stale = true; return; }
+const refreshIfVisible = async () => {
+  if (await windowHidden()) { stale = true; return; }
   stale = false;
   refresh();
 };
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && stale) refreshIfVisible(); });
+const catchUp = () => { if (stale) refreshIfVisible(); };
+document.addEventListener("visibilitychange", catchUp);
+window.addEventListener("focus", catchUp);
 backend.onUpdate(refreshIfVisible);
 setInterval(refreshIfVisible, 60_000);
 refresh();

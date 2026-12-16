@@ -43,14 +43,21 @@ pub struct Service {
 
 impl Service {
     pub fn new(store: Store, config: &Config, paths: &Paths) -> Result<Service> {
+        let games = launchers::installed_games()?;
+        let monitor = Monitor::new(config, paths.capture_dir.clone(), games.clone())?;
+        // A previous run that was killed (PC shut down mid-game) leaves its
+        // session open; its capture files still hold the figures.
+        match monitor.recover_interrupted(&store) {
+            Ok(0) => {}
+            Ok(recovered) => tracing::info!(recovered, "interrupted sessions evaluated"),
+            Err(e) => tracing::warn!(error = %e, "interrupted sessions not evaluated"),
+        }
         let closed = store.close_dangling_sessions()?;
         if closed > 0 {
             tracing::warn!(closed, "closed sessions left open by a previous run");
         }
-        let games = launchers::installed_games()?;
-        let monitor = Monitor::new(config, paths.capture_dir.clone(), games.clone())?;
-        // A previous run that was killed may have left PresentMon, its ETW
-        // session and raw capture files behind.
+        // It may also have left PresentMon, its ETW session and raw capture
+        // files behind.
         monitor.cleanup_stale_captures();
         let vault = if config.vault_enabled {
             match Vault::open(&paths.vault_dir) {

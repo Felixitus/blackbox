@@ -82,6 +82,18 @@ fn end(s: &mut Scenario, t0: i64) -> MonitorEvent {
 // the other inside a single test.
 #[test]
 fn capture_pipeline_with_presentmon_stand_in() {
+    // Elevated (e.g. on CI runners), only an Intel-signed PresentMon may run,
+    // so the unsigned stand-in must be refused and the pipeline cannot run.
+    if blackbox_core::system::is_elevated() {
+        let mut s = scenario("app={exe}\nft=4.0\n");
+        let started = s.monitor.poll(&s.store, 1000).unwrap();
+        assert!(
+            matches!(&started[..], [MonitorEvent::SessionStarted { capturing: false, .. }]),
+            "an unsigned PresentMon must not start elevated: {started:?}"
+        );
+        eprintln!("elevated: unsigned stand-in refused as expected, capture pipeline skipped");
+        return;
+    }
     // --- normal session: 4 ms per frame = 250 FPS ---
     // A busy background program runs meanwhile; it must show up as load.
     // Load counts as a share of the whole CPU and one busy loop fills one
