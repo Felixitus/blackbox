@@ -8,7 +8,9 @@ your system and backs up the settings of the detected games. After that:
 - **Closing the window** – Blackbox keeps running in the notification area
   and keeps recording. A click on the icon opens the window again.
 - **Quit** – right-click the icon in the notification area › Quit. A running
-  session is closed cleanly.
+  session is closed cleanly. If the PC is shut down or Blackbox ends during a
+  game, the session is evaluated from its capture on the next start (note
+  "Blackbox was closed during the session").
 - **Scan now** – captures changes right away instead of after 15 minutes.
 
 Only one Blackbox can run at a time; a second start brings the existing

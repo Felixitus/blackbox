@@ -49,6 +49,11 @@ behave the same.
    game starts another executable (launcher → game), PresentMon is restarted
    and writes a further part; the parts are joined on the common clock. When
    the game ends, the parts are condensed into figures and deleted.
+   Helper programs in the game folder (crash reporters such as
+   `crashpad_handler.exe`, anti-cheat services such as `*_BE.exe`,
+   `BEService*`, `EasyAntiCheat*`; `monitor::is_helper_exe`) neither start nor
+   keep a session alive and are not captured. They still count as "game
+   running" before a restore, because they may hold the files open.
 4. **Analysis.** `analyze_sessions` compares every session with the median
    of up to five earlier good sessions of the same game. For a drop,
    `report::suspects_for` returns the changes since the last good session.
@@ -68,6 +73,12 @@ behave the same.
 - **Leftovers.** PresentMon is placed in a Windows job object that ends it
   together with Blackbox, however Blackbox ends. On start, Blackbox ends a
   capture session left over from a crash and deletes old raw files.
+- **Interrupted sessions.** During a session the foreground samples are also
+  appended to `session-<id>.fg` next to the capture parts. If Blackbox ends
+  before the session does (shutdown, crash), the next start evaluates the
+  parts with these samples (`Monitor::recover_interrupted`), using the time
+  of the last write as the session end, and notes `note:recovered`. Only
+  sessions without a usable capture are closed without figures.
 - **Rights.** Elevated, PresentMon is only started with a valid Intel
   signature (`system::may_run_presentmon`), checked again when the file
   changes: the file lies in a folder the user can write to.
@@ -181,8 +192,14 @@ of adding one. Files over 2 MB are not backed up.
 - `config.json` is written to a temporary file and renamed. A damaged file
   does not lock the window: defaults are used and the window offers a reset
   that keeps the damaged file.
-- The window does not rebuild while it is hidden in the notification area;
-  it catches up when shown.
+- The window does not rebuild while it is hidden in the notification area
+  or minimized (asked through the Tauri window, because WebView2 keeps
+  reporting a hidden window as visible); it catches up when shown.
+- A vault that cannot be read does not block the window: the dashboard
+  carries `vault_error` and only the vault view shows it. Damaged databases
+  (`Error::is_damaged_database`) get an explanation instead of SQLite's
+  message. A dashboard error is logged once when it appears and once when it
+  is gone, not on every refresh.
 
 ## Languages
 
